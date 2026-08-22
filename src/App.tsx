@@ -1,4 +1,4 @@
-import { FormEvent, KeyboardEvent, useEffect, useMemo, useRef, useState } from "react";
+import { ClipboardEvent, FormEvent, KeyboardEvent, useEffect, useMemo, useRef, useState } from "react";
 
 type Room = {
   id: string;
@@ -15,6 +15,8 @@ type ChatMessage = {
   user_id: string;
   username: string;
   content: string;
+  message_type?: "text" | "image";
+  image_url?: string | null;
   created_at: string;
 };
 
@@ -79,12 +81,17 @@ export default function Home() {
   const [draft, setDraft] = useState("");
   const [sendBusy, setSendBusy] = useState(false);
   const [sendError, setSendError] = useState("");
+  const [selectedImage, setSelectedImage] = useState<File | null>(null);
+  const [selectedImageUrl, setSelectedImageUrl] = useState("");
+  const [uploadProgress, setUploadProgress] = useState(0);
+  const [lightboxUrl, setLightboxUrl] = useState("");
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [showPeople, setShowPeople] = useState(false);
   const [onlineNames, setOnlineNames] = useState<string[]>(["青禾", "小岛", "山眠", "北桥", "晚星"]);
   const messageEndRef = useRef<HTMLDivElement>(null);
   const channelRef = useRef<EventSource | null>(null);
   const inputLoggedRef = useRef(false);
+  const fileInputRef = useRef<HTMLInputElement>(null);
 
   const activeRoom = rooms.find((room) => room.id === activeRoomId) || rooms[0];
 
@@ -144,6 +151,12 @@ export default function Home() {
     messageEndRef.current?.scrollIntoView({ behavior: "smooth" });
   }, [messages]);
 
+  useEffect(() => {
+    return () => {
+      if (selectedImageUrl) URL.revokeObjectURL(selectedImageUrl);
+    };
+  }, [selectedImageUrl]);
+
   async function handleAuth(event: FormEvent) {
     event.preventDefault();
     setAuthMessage("");
@@ -173,40 +186,105 @@ export default function Home() {
 
   async function sendMessage() {
     const content = draft.trim();
-    logClient("send_function_entered", { roomId: activeRoomId, draftLength: content.length, hasProfile: Boolean(profile), sendBusy });
-    if (!content || !profile || sendBusy) {
-      setSendError(!content ? "请先写一点想说的话" : !profile ? "登录状态已失效，请重新登录" : "上一条消息还在发送中");
-      logClient("send_blocked", { empty: !content, hasProfile: Boolean(profile), sendBusy });
+    const image = selectedImage;
+    logClient("send_function_entered", { roomId: activeRoomId, draftLength: content.length, hasImage: Boolean(image), hasProfile: Boolean(profile), sendBusy });
+    if ((!content && !image) || !profile || sendBusy) {
+      setSendError(!content && !image ? "请先写点什么或选择一张图片" : !profile ? "登录状态已失效，请重新登录" : "上一条消息还在发送中");
+      logClient("send_blocked", { empty: !content && !image, hasProfile: Boolean(profile), sendBusy });
       return;
     }
-    setDraft("");
     setSendError("");
     setSendBusy(true);
-    const optimistic: ChatMessage = { id: `pending-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`, room_id: activeRoomId, user_id: profile.id, username: profile.username, content, created_at: new Date().toISOString() };
-    setMessages((current) => [...current, optimistic]);
+    setUploadProgress(image ? 1 : 0);
+    let uploadedImageUrl: string | null = null;
+    let optimistic: ChatMessage | null = null;
     try {
-      logClient("message_request_started", { roomId: activeRoomId, length: content.length });
+      if (image) uploadedImageUrl = await uploadImage(image);
+      optimistic = {
+        id: `pending-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`,
+        room_id: activeRoomId,
+        user_id: profile.id,
+        username: profile.username,
+        content,
+        message_type: uploadedImageUrl ? "image" : "text",
+        image_url: uploadedImageUrl,
+        created_at: new Date().toISOString(),
+      };
+      setMessages((current) => [...current, optimistic!]);
+      logClient("message_request_started", { roomId: activeRoomId, length: content.length, hasImage: Boolean(uploadedImageUrl) });
       const response = await fetch("/api/messages", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         credentials: "same-origin",
-        body: JSON.stringify({ roomId: activeRoomId, content }),
+        body: JSON.stringify({ roomId: activeRoomId, content, imageUrl: uploadedImageUrl }),
       });
       const data = await response.json();
       logClient("message_response", { status: response.status, ok: response.ok });
       if (!response.ok) throw new Error(data.error || "消息发送失败");
       const saved = data.message as ChatMessage;
       setMessages((current) => {
-        const withoutPending = current.filter((item) => item.id !== optimistic.id);
+        const withoutPending = current.filter((item) => item.id !== optimistic?.id);
         return withoutPending.some((item) => item.id === saved.id) ? withoutPending : [...withoutPending, saved];
       });
+      setDraft("");
+      clearSelectedImage();
     } catch (error) {
       logClient("message_request_failed", { error: error instanceof Error ? error.message : "unknown" });
-      setMessages((current) => current.filter((item) => item.id !== optimistic.id));
-      setDraft(content);
+      if (optimistic) setMessages((current) => current.filter((item) => item.id !== optimistic?.id));
       setSendError(error instanceof Error ? error.message : "消息发送失败，请稍后重试");
     } finally {
+      setUploadProgress(0);
       setSendBusy(false);
+    }
+  }
+
+  function uploadImage(file: File): Promise<string> {
+    return new Promise((resolve, reject) => {
+      const request = new XMLHttpRequest();
+      request.open("POST", "/api/images");
+      request.withCredentials = true;
+      request.setRequestHeader("Content-Type", file.type || "application/octet-stream");
+      request.upload.onprogress = (event) => {
+        if (event.lengthComputable) setUploadProgress(Math.max(1, Math.round((event.loaded / event.total) * 100)));
+      };
+      request.onerror = () => reject(new Error("图片上传失败，请检查网络后重试"));
+      request.onload = () => {
+        try {
+          const data = JSON.parse(request.responseText || "{}");
+          if (request.status < 200 || request.status >= 300) reject(new Error(data.error || "图片上传失败"));
+          else resolve(data.imageUrl);
+        } catch {
+          reject(new Error("图片上传响应异常"));
+        }
+      };
+      request.send(file);
+    });
+  }
+
+  function chooseImage(file?: File) {
+    if (!file) return;
+    const allowed = ["image/jpeg", "image/png", "image/webp", "image/gif"];
+    if (!allowed.includes(file.type)) return setSendError("只支持 JPEG、PNG、WebP 和 GIF 图片");
+    if (file.size > 2 * 1024 * 1024) return setSendError("图片不能超过 2MB 哦");
+    if (selectedImageUrl) URL.revokeObjectURL(selectedImageUrl);
+    setSelectedImage(file);
+    setSelectedImageUrl(URL.createObjectURL(file));
+    setSendError("");
+    logClient("image_selected", { type: file.type, size: file.size });
+  }
+
+  function clearSelectedImage() {
+    if (selectedImageUrl) URL.revokeObjectURL(selectedImageUrl);
+    setSelectedImage(null);
+    setSelectedImageUrl("");
+    if (fileInputRef.current) fileInputRef.current.value = "";
+  }
+
+  function handleComposerPaste(event: ClipboardEvent<HTMLTextAreaElement>) {
+    const image = [...event.clipboardData.files].find((file) => file.type.startsWith("image/"));
+    if (image) {
+      event.preventDefault();
+      chooseImage(image);
     }
   }
 
@@ -220,7 +298,7 @@ export default function Home() {
 
   function handleSendSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    logClient("composer_submit", { draftLength: draft.trim().length, sendBusy });
+    logClient("composer_submit", { draftLength: draft.trim().length, hasImage: Boolean(selectedImage), sendBusy });
     sendMessage();
   }
 
@@ -326,7 +404,12 @@ export default function Home() {
                 {!mine && !grouped && <span className="avatar message-avatar" style={{ background: avatarColor(message.username) }}>{message.username.slice(0, 1)}</span>}
                 <div className="message-body">
                   {!grouped && <div className="message-meta"><strong>{mine ? "我" : message.username}</strong><time>{formatTime(message.created_at)}</time></div>}
-                  <p className={message.id.startsWith("pending-") ? "pending" : ""}>{message.content}</p>
+                  {message.image_url && (
+                    <button className={`image-message ${message.id.startsWith("pending-") ? "pending" : ""}`} onClick={() => setLightboxUrl(message.image_url || "")} aria-label="查看大图">
+                      <img src={message.image_url} alt={`${message.username} 发送的图片`} loading="lazy" />
+                    </button>
+                  )}
+                  {message.content && <p className={`${message.image_url ? "image-caption" : ""} ${message.id.startsWith("pending-") ? "pending" : ""}`}>{message.content}</p>}
                 </div>
               </article>
             );
@@ -336,8 +419,22 @@ export default function Home() {
 
         <div className="composer-wrap">
           <form className="composer" onSubmit={handleSendSubmit}>
-            <textarea value={draft} onChange={(event) => handleDraftChange(event.target.value)} onKeyDown={handleDraftKeyDown} placeholder={`说点什么给「${activeRoom.name}」吧…`} rows={1} />
-            <div className="composer-actions"><span className={sendError ? "send-error" : ""}>{sendError || `${draft.length}/500 · Enter 发送 · ${CLIENT_VERSION}`}</span><button type="submit" aria-disabled={!draft.trim() || sendBusy} onPointerDown={() => logClient("send_button_pointer", { draftLength: draft.trim().length, sendBusy })} aria-label="发送消息">{sendBusy ? "…" : "↑"}</button></div>
+            {selectedImageUrl && (
+              <div className="selected-image">
+                <img src={selectedImageUrl} alt="待发送图片预览" />
+                <div><strong>{selectedImage?.name}</strong><small>{selectedImage ? `${(selectedImage.size / 1024 / 1024).toFixed(2)}MB` : ""}{sendBusy && uploadProgress ? ` · 上传 ${uploadProgress}%` : ""}</small></div>
+                <button type="button" onClick={clearSelectedImage} disabled={sendBusy} aria-label="移除图片">×</button>
+              </div>
+            )}
+            <textarea value={draft} onChange={(event) => handleDraftChange(event.target.value)} onKeyDown={handleDraftKeyDown} onPaste={handleComposerPaste} placeholder={selectedImage ? "可以给图片加一句话…" : `说点什么给「${activeRoom.name}」吧…`} rows={1} />
+            <div className="composer-actions">
+              <div className="composer-tools">
+                <input ref={fileInputRef} className="file-input" type="file" accept="image/jpeg,image/png,image/webp,image/gif" onChange={(event) => chooseImage(event.target.files?.[0])} />
+                <button type="button" className="attachment-button" onClick={() => fileInputRef.current?.click()} disabled={sendBusy} aria-label="选择图片">▧ <span>图片</span></button>
+                <span className={sendError ? "send-error" : ""}>{sendError || `${draft.length}/500 · 单图最大 2MB`}</span>
+              </div>
+              <button className="send-button" type="submit" aria-disabled={(!draft.trim() && !selectedImage) || sendBusy} onPointerDown={() => logClient("send_button_pointer", { draftLength: draft.trim().length, hasImage: Boolean(selectedImage), sendBusy })} aria-label="发送消息">{sendBusy ? "…" : "↑"}</button>
+            </div>
           </form>
         </div>
       </section>
@@ -349,6 +446,13 @@ export default function Home() {
         </div>
         <div className="room-card"><span className={`room-symbol ${activeRoom.tone}`}>{activeRoom.symbol}</span><h3>{activeRoom.name}</h3><p>{activeRoom.description}</p><div><span>创建于 2026 年</span><span>公共房间</span></div></div>
       </aside>
+
+      {lightboxUrl && (
+        <div className="image-lightbox" role="dialog" aria-modal="true" aria-label="图片预览" onClick={() => setLightboxUrl("")}>
+          <button onClick={() => setLightboxUrl("")} aria-label="关闭图片预览">×</button>
+          <img src={lightboxUrl} alt="聊天图片大图" onClick={(event) => event.stopPropagation()} />
+        </div>
+      )}
     </main>
   );
 }

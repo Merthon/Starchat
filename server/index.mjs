@@ -1,6 +1,6 @@
 import { createHmac, randomBytes, randomUUID, scryptSync, timingSafeEqual } from "node:crypto";
 import { createServer } from "node:http";
-import { mkdirSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { join } from "node:path";
 
@@ -14,6 +14,7 @@ if (!SESSION_SECRET || SESSION_SECRET.length < 32) {
 }
 
 mkdirSync(DATA_DIR, { recursive: true });
+mkdirSync(join(DATA_DIR, "uploads"), { recursive: true });
 const db = new DatabaseSync(join(DATA_DIR, "songyu.db"));
 db.exec("PRAGMA journal_mode = WAL");
 db.exec("PRAGMA foreign_keys = ON");
@@ -45,6 +46,10 @@ db.exec(`
     ON messages(room_id, created_at DESC);
 `);
 
+const messageColumns = new Set(db.prepare("PRAGMA table_info(messages)").all().map((column) => column.name));
+if (!messageColumns.has("message_type")) db.exec("ALTER TABLE messages ADD COLUMN message_type TEXT NOT NULL DEFAULT 'text'");
+if (!messageColumns.has("image_url")) db.exec("ALTER TABLE messages ADD COLUMN image_url TEXT");
+
 const seedRoom = db.prepare(`
   INSERT INTO rooms (id, name, description, symbol, tone, created_at)
   VALUES (?, ?, ?, ?, ?, ?)
@@ -64,6 +69,8 @@ for (const room of [
 
 const clients = new Map();
 const rateLimits = new Map();
+const uploadLimits = new Map();
+const MAX_IMAGE_BYTES = 2 * 1024 * 1024;
 
 function json(res, status, body, headers = {}) {
   res.writeHead(status, {
@@ -133,6 +140,33 @@ function readBody(req) {
   });
 }
 
+function readBinaryBody(req, maxBytes) {
+  return new Promise((resolve, reject) => {
+    const declaredLength = Number(req.headers["content-length"] || 0);
+    if (declaredLength > maxBytes) return reject(Object.assign(new Error("图片不能超过 2MB"), { status: 413 }));
+    const chunks = [];
+    let length = 0;
+    req.on("data", (chunk) => {
+      length += chunk.length;
+      if (length > maxBytes) {
+        reject(Object.assign(new Error("图片不能超过 2MB"), { status: 413 }));
+        req.destroy();
+      } else chunks.push(chunk);
+    });
+    req.on("end", () => resolve(Buffer.concat(chunks)));
+    req.on("error", reject);
+  });
+}
+
+function detectImage(buffer) {
+  if (buffer.length >= 3 && buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff) return { ext: "jpg", type: "image/jpeg" };
+  if (buffer.length >= 8 && buffer.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))) return { ext: "png", type: "image/png" };
+  const header = buffer.subarray(0, 6).toString("ascii");
+  if (header === "GIF87a" || header === "GIF89a") return { ext: "gif", type: "image/gif" };
+  if (buffer.length >= 12 && buffer.subarray(0, 4).toString("ascii") === "RIFF" && buffer.subarray(8, 12).toString("ascii") === "WEBP") return { ext: "webp", type: "image/webp" };
+  return null;
+}
+
 function hashPassword(password, salt = randomBytes(16).toString("hex")) {
   return { salt, hash: scryptSync(password, salt, 64).toString("hex") };
 }
@@ -168,8 +202,26 @@ function allowMessage(userId) {
   return true;
 }
 
+function allowUpload(userId) {
+  const now = Date.now();
+  const recent = (uploadLimits.get(userId) || []).filter((time) => now - time < 60 * 60 * 1000);
+  if (recent.length >= 30) return false;
+  recent.push(now);
+  uploadLimits.set(userId, recent);
+  return true;
+}
+
 async function handle(req, res) {
   const url = new URL(req.url, `http://${req.headers.host || "localhost"}`);
+  const uploadMatch = url.pathname.match(/^\/uploads\/([a-f0-9-]+\.(jpg|png|webp|gif))$/);
+  if (uploadMatch && req.method === "GET") {
+    const types = { jpg: "image/jpeg", png: "image/png", webp: "image/webp", gif: "image/gif" };
+    try {
+      const file = readFileSync(join(DATA_DIR, "uploads", uploadMatch[1]));
+      res.writeHead(200, { "Content-Type": types[uploadMatch[2]], "Cache-Control": "public, max-age=2592000, immutable", "X-Content-Type-Options": "nosniff" });
+      return res.end(file);
+    } catch { return json(res, 404, { error: "图片不存在" }); }
+  }
   if (url.pathname === "/api/health" && req.method === "GET") return json(res, 200, { ok: true });
   if (["POST", "PUT", "PATCH", "DELETE"].includes(req.method) && !sameOrigin(req)) return json(res, 403, { error: "请求来源无效" });
 
@@ -230,11 +282,24 @@ async function handle(req, res) {
     return json(res, 200, { rooms });
   }
 
+  if (url.pathname === "/api/images" && req.method === "POST") {
+    if (!allowUpload(user.id)) return json(res, 429, { error: "图片上传太频繁，请稍后再试" });
+    let buffer;
+    try { buffer = await readBinaryBody(req, MAX_IMAGE_BYTES); }
+    catch (error) { return json(res, error.status || 400, { error: error.message || "图片上传失败" }); }
+    const image = detectImage(buffer);
+    if (!image) return json(res, 415, { error: "只支持 JPEG、PNG、WebP 和 GIF 图片" });
+    const filename = `${randomUUID()}.${image.ext}`;
+    writeFileSync(join(DATA_DIR, "uploads", filename), buffer, { flag: "wx", mode: 0o640 });
+    console.log(JSON.stringify({ type: "image_saved", userId: user.id, filename, bytes: buffer.length, imageType: image.type, at: new Date().toISOString() }));
+    return json(res, 201, { imageUrl: `/uploads/${filename}` });
+  }
+
   if (url.pathname === "/api/messages" && req.method === "GET") {
     const roomId = url.searchParams.get("roomId");
     if (!db.prepare("SELECT id FROM rooms WHERE id = ?").get(roomId)) return json(res, 404, { error: "房间不存在" });
     const messages = db.prepare(`SELECT * FROM (
-      SELECT id, room_id, user_id, username, content, created_at FROM messages
+      SELECT id, room_id, user_id, username, content, message_type, image_url, created_at FROM messages
       WHERE room_id = ? ORDER BY created_at DESC LIMIT 100
     ) ORDER BY created_at ASC`).all(roomId);
     return json(res, 200, { messages });
@@ -244,13 +309,16 @@ async function handle(req, res) {
     const body = await readBody(req);
     const roomId = String(body.roomId || "");
     const content = String(body.content || "").trim();
-    console.log(JSON.stringify({ type: "message_attempt", userId: user.id, roomId, length: content.length, at: new Date().toISOString() }));
+    const imageUrl = body.imageUrl ? String(body.imageUrl) : null;
+    const validImageUrl = !imageUrl || /^\/uploads\/[a-f0-9-]+\.(jpg|png|webp|gif)$/.test(imageUrl);
+    console.log(JSON.stringify({ type: "message_attempt", userId: user.id, roomId, length: content.length, hasImage: Boolean(imageUrl), at: new Date().toISOString() }));
     if (!db.prepare("SELECT id FROM rooms WHERE id = ?").get(roomId)) return json(res, 404, { error: "房间不存在" });
-    if (!content || content.length > 500) return json(res, 400, { error: "消息需要在 1–500 字之间" });
+    if ((!content && !imageUrl) || content.length > 500) return json(res, 400, { error: "请输入文字或选择一张图片" });
+    if (!validImageUrl) return json(res, 400, { error: "图片地址无效" });
     if (!allowMessage(user.id)) return json(res, 429, { error: "说慢一点点，休息几秒再发送吧" });
-    const message = { id: randomUUID(), room_id: roomId, user_id: user.id, username: user.username, content, created_at: new Date().toISOString() };
-    db.prepare("INSERT INTO messages (id, room_id, user_id, username, content, created_at) VALUES (?, ?, ?, ?, ?, ?)")
-      .run(message.id, message.room_id, message.user_id, message.username, message.content, message.created_at);
+    const message = { id: randomUUID(), room_id: roomId, user_id: user.id, username: user.username, content, message_type: imageUrl ? "image" : "text", image_url: imageUrl, created_at: new Date().toISOString() };
+    db.prepare("INSERT INTO messages (id, room_id, user_id, username, content, message_type, image_url, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)")
+      .run(message.id, message.room_id, message.user_id, message.username, message.content, message.message_type, message.image_url, message.created_at);
     broadcast(roomId, "message", message);
     console.log(JSON.stringify({ type: "message_saved", messageId: message.id, userId: user.id, roomId, at: message.created_at }));
     return json(res, 201, { message });
