@@ -11,6 +11,8 @@ const SESSION_SECRET = process.env.SESSION_SECRET;
 const MESSAGE_TTL_MS = 12 * 60 * 60 * 1000;
 const CLEANUP_INTERVAL_MS = 10 * 60 * 1000;
 const MAX_IMAGE_BYTES = 2 * 1024 * 1024;
+const MAX_AUDIO_BYTES = 2 * 1024 * 1024;
+const MAX_AUDIO_SECONDS = 60;
 const MAX_GROUP_MEMBERS = 50;
 
 if (!SESSION_SECRET || SESSION_SECRET.length < 32) throw new Error("SESSION_SECRET must contain at least 32 characters");
@@ -75,7 +77,7 @@ db.exec(`
     sender_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
     recipient_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
     username TEXT NOT NULL, content TEXT NOT NULL,
-    message_type TEXT NOT NULL DEFAULT 'text', image_url TEXT,
+    message_type TEXT NOT NULL DEFAULT 'text', image_url TEXT, audio_url TEXT, audio_duration INTEGER,
     created_at TEXT NOT NULL, expires_at TEXT NOT NULL, read_at TEXT
   );
   CREATE INDEX IF NOT EXISTS idx_direct_messages_conversation_created ON direct_messages(conversation_id,created_at DESC);
@@ -112,7 +114,7 @@ db.exec(`
     group_id TEXT NOT NULL REFERENCES private_groups(id) ON DELETE CASCADE,
     sender_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
     username TEXT NOT NULL, content TEXT NOT NULL,
-    message_type TEXT NOT NULL DEFAULT 'text', image_url TEXT,
+    message_type TEXT NOT NULL DEFAULT 'text', image_url TEXT, audio_url TEXT, audio_duration INTEGER,
     created_at TEXT NOT NULL, expires_at TEXT NOT NULL
   );
   CREATE INDEX IF NOT EXISTS idx_group_messages_created ON group_messages(group_id,created_at DESC);
@@ -164,6 +166,11 @@ if (!directColumns.has("message_type")) db.exec("ALTER TABLE direct_messages ADD
 if (!directColumns.has("image_url")) db.exec("ALTER TABLE direct_messages ADD COLUMN image_url TEXT");
 if (!directColumns.has("expires_at")) db.exec("ALTER TABLE direct_messages ADD COLUMN expires_at TEXT");
 if (!directColumns.has("read_at")) db.exec("ALTER TABLE direct_messages ADD COLUMN read_at TEXT");
+if (!directColumns.has("audio_url")) db.exec("ALTER TABLE direct_messages ADD COLUMN audio_url TEXT");
+if (!directColumns.has("audio_duration")) db.exec("ALTER TABLE direct_messages ADD COLUMN audio_duration INTEGER");
+const groupMessageColumns = tableColumns("group_messages");
+if (!groupMessageColumns.has("audio_url")) db.exec("ALTER TABLE group_messages ADD COLUMN audio_url TEXT");
+if (!groupMessageColumns.has("audio_duration")) db.exec("ALTER TABLE group_messages ADD COLUMN audio_duration INTEGER");
 
 const roomClients = new Map(); // Legacy public rooms are never exposed; retained only for expiry broadcasts during migration.
 const directClients = new Map();
@@ -209,7 +216,8 @@ function currentUser(req) {
 
 function sessionCookie(req, user) {
   const secure = req.headers["x-forwarded-proto"] === "https" ? "; Secure" : "";
-  return `songyu_session=${encodeURIComponent(signSession(user))}; Path=/; HttpOnly; SameSite=Lax; Max-Age=2592000${secure}`;
+  // Deliberately omit Max-Age/Expires: closing the browser ends the login session.
+  return `songyu_session=${encodeURIComponent(signSession(user))}; Path=/; HttpOnly; SameSite=Lax${secure}`;
 }
 
 function clearCookie(req) {
@@ -255,6 +263,16 @@ function detectImage(buffer) {
   const header = buffer.subarray(0, 6).toString("ascii");
   if (header === "GIF87a" || header === "GIF89a") return { ext: "gif", type: "image/gif" };
   if (buffer.length >= 12 && buffer.subarray(0,4).toString("ascii") === "RIFF" && buffer.subarray(8,12).toString("ascii") === "WEBP") return { ext: "webp", type: "image/webp" };
+  return null;
+}
+
+function detectAudio(buffer) {
+  if (buffer.length >= 4 && buffer.subarray(0,4).equals(Buffer.from([0x1a,0x45,0xdf,0xa3]))) return { ext:"webm",type:"audio/webm" };
+  if (buffer.length >= 4 && buffer.subarray(0,4).toString("ascii") === "OggS") return { ext:"ogg",type:"audio/ogg" };
+  if (buffer.length >= 12 && buffer.subarray(4,8).toString("ascii") === "ftyp") return { ext:"m4a",type:"audio/mp4" };
+  if (buffer.length >= 12 && buffer.subarray(0,4).toString("ascii") === "RIFF" && buffer.subarray(8,12).toString("ascii") === "WAVE") return { ext:"wav",type:"audio/wav" };
+  if (buffer.length >= 3 && buffer.subarray(0,3).toString("ascii") === "ID3") return { ext:"mp3",type:"audio/mpeg" };
+  if (buffer.length >= 2 && buffer[0] === 0xff && (buffer[1] & 0xe0) === 0xe0) return { ext:"mp3",type:"audio/mpeg" };
   return null;
 }
 
@@ -356,7 +374,7 @@ function conversationList(userId) {
     // Empty legacy conversations and expired deleted-friend threads must not leave strangers in the message list.
     if (!canMessage && !last) return null;
     const unread = db.prepare("SELECT COUNT(*) count FROM direct_messages WHERE conversation_id=? AND recipient_id=? AND read_at IS NULL AND expires_at>?").get(conversation.id,userId,now).count;
-    return { id: conversation.id, user_id: other.id, username: other.username, songyu_id: other.songyu_id, last_message: last ? (last.message_type === "image" ? "[图片]" : last.content) : "开始一段私密对话", last_at: last?.created_at || conversation.updated_at, unread, can_message: canMessage };
+    return { id: conversation.id, user_id: other.id, username: other.username, songyu_id: other.songyu_id, last_message: last ? (last.message_type === "image" ? "[图片]" : last.message_type === "voice" ? "[语音]" : last.content) : "开始一段私密对话", last_at: last?.created_at || conversation.updated_at, unread, can_message: canMessage };
   }).filter(Boolean);
 }
 
@@ -365,7 +383,7 @@ function groupList(userId) {
   return db.prepare(`SELECT g.*,gm.joined_at,gm.last_read_at,gm.role,(SELECT COUNT(*) FROM group_members x WHERE x.group_id=g.id) member_count FROM private_groups g JOIN group_members gm ON gm.group_id=g.id WHERE gm.user_id=? ORDER BY g.updated_at DESC`).all(userId).map((group) => {
     const last = db.prepare("SELECT content,message_type,created_at FROM group_messages WHERE group_id=? AND created_at>=? AND expires_at>? ORDER BY created_at DESC LIMIT 1").get(group.id,group.joined_at,now);
     const unread = db.prepare("SELECT COUNT(*) count FROM group_messages WHERE group_id=? AND sender_id<>? AND created_at>? AND created_at>=? AND expires_at>?").get(group.id,userId,group.last_read_at,group.joined_at,now).count;
-    return { id: group.id, name: group.name, owner_id: group.owner_id, role: group.role, member_count: group.member_count, last_message: last ? (last.message_type === "image" ? "[图片]" : last.content) : "私密群聊已创建", last_at: last?.created_at || group.updated_at, unread };
+    return { id: group.id, name: group.name, owner_id: group.owner_id, role: group.role, member_count: group.member_count, last_message: last ? (last.message_type === "image" ? "[图片]" : last.message_type === "voice" ? "[语音]" : last.content) : "私密群聊已创建", last_at: last?.created_at || group.updated_at, unread };
   });
 }
 
@@ -469,6 +487,18 @@ async function handle(req, res) {
     return json(res,201,{ imageUrl:`/api/media/${id}` });
   }
 
+  if (url.pathname === "/api/audio" && req.method === "POST") {
+    if (!allowAction(uploadLimits,`${user.id}:audio`,60*60*1000,60)) return json(res,429,{ error:"语音发送太频繁，请稍后再试" });
+    let buffer;
+    try { buffer = await readBinaryBody(req,MAX_AUDIO_BYTES); } catch (error) { return json(res,error.status || 400,{ error:error.message?.replace("图片","语音") || "语音上传失败" }); }
+    const audio = detectAudio(buffer);
+    if (!audio) return json(res,415,{ error:"不支持这种语音格式" });
+    const id = randomUUID(); const filename = `${id}.${audio.ext}`; const now = new Date().toISOString(); const expiresAt = messageExpiry();
+    writeFileSync(join(uploadDirectory,filename),buffer,{ flag:"wx",mode:0o640 });
+    db.prepare("INSERT INTO uploads (id,owner_id,filename,mime_type,size_bytes,scope,created_at,expires_at) VALUES (?,?,?,?,?,'pending',?,?)").run(id,user.id,filename,audio.type,buffer.length,now,expiresAt);
+    return json(res,201,{ audioUrl:`/api/media/${id}` });
+  }
+
   if (url.pathname === "/api/friends" && req.method === "GET") return json(res,200,{ friends:friendList(user.id) });
 
   if (url.pathname === "/api/friends/search" && req.method === "GET") {
@@ -554,7 +584,7 @@ async function handle(req, res) {
     const conversationId = String(url.searchParams.get("conversationId") || "");
     if (!participant(conversationId,user.id)) return json(res,403,{ error:"无权查看这段私聊" });
     const now = new Date().toISOString();
-    const messages = db.prepare("SELECT id,conversation_id,sender_id user_id,username,content,message_type,image_url,created_at,expires_at FROM direct_messages WHERE conversation_id=? AND expires_at>? ORDER BY created_at ASC LIMIT 100").all(conversationId,now);
+    const messages = db.prepare("SELECT id,conversation_id,sender_id user_id,username,content,message_type,image_url,audio_url,audio_duration,created_at,expires_at FROM direct_messages WHERE conversation_id=? AND expires_at>? ORDER BY created_at ASC LIMIT 100").all(conversationId,now);
     db.prepare("UPDATE direct_messages SET read_at=? WHERE conversation_id=? AND recipient_id=? AND read_at IS NULL").run(now,conversationId,user.id);
     broadcastInbox(user.id,["messages"]); return json(res,200,{ messages });
   }
@@ -564,12 +594,15 @@ async function handle(req, res) {
     if (!conversation) return json(res,403,{ error:"无权向这段私聊发送消息" });
     const recipientId = conversation.user_a_id===user.id ? conversation.user_b_id : conversation.user_a_id;
     if (!areFriends(user.id,recipientId) || blockedEitherWay(user.id,recipientId)) return json(res,403,{ error:"成为好友后才能继续发送消息" });
-    const content = String(body.content || "").trim(); const imageUrl = body.imageUrl ? String(body.imageUrl) : null; const upload = imageUrl ? pendingUpload(imageUrl,user.id) : null;
-    if ((!content && !imageUrl) || content.length>500) return json(res,400,{ error:"请输入文字或选择一张图片" });
-    if (imageUrl && !upload) return json(res,400,{ error:"图片已失效，请重新选择" });
+    const content = String(body.content || "").trim(); const imageUrl = body.imageUrl ? String(body.imageUrl) : null; const audioUrl = body.audioUrl ? String(body.audioUrl) : null; const audioDuration = Math.round(Number(body.audioDuration || 0));
+    if (imageUrl && audioUrl) return json(res,400,{ error:"图片和语音请分开发送" });
+    const upload = imageUrl ? pendingUpload(imageUrl,user.id) : audioUrl ? pendingUpload(audioUrl,user.id) : null;
+    if ((!content && !imageUrl && !audioUrl) || content.length>500) return json(res,400,{ error:"请输入文字、选择图片或录制语音" });
+    if ((imageUrl || audioUrl) && !upload) return json(res,400,{ error:"附件已失效，请重新选择" });
+    if (audioUrl && (audioDuration<1 || audioDuration>MAX_AUDIO_SECONDS)) return json(res,400,{ error:"语音时长需要在 1–60 秒之间" });
     if (!allowAction(messageLimits,user.id,10_000,6)) return json(res,429,{ error:"说慢一点点，休息几秒再发送吧" });
-    const expiresAt = messageExpiry(); const message = { id:randomUUID(),conversation_id:conversationId,user_id:user.id,recipient_id:recipientId,username:user.username,content,message_type:imageUrl?"image":"text",image_url:imageUrl,created_at:new Date().toISOString(),expires_at:expiresAt };
-    db.prepare("INSERT INTO direct_messages (id,conversation_id,sender_id,recipient_id,username,content,message_type,image_url,created_at,expires_at) VALUES (?,?,?,?,?,?,?,?,?,?)").run(message.id,conversationId,user.id,recipientId,user.username,content,message.message_type,imageUrl,message.created_at,expiresAt);
+    const expiresAt = messageExpiry(); const message = { id:randomUUID(),conversation_id:conversationId,user_id:user.id,recipient_id:recipientId,username:user.username,content,message_type:audioUrl?"voice":imageUrl?"image":"text",image_url:imageUrl,audio_url:audioUrl,audio_duration:audioUrl?audioDuration:null,created_at:new Date().toISOString(),expires_at:expiresAt };
+    db.prepare("INSERT INTO direct_messages (id,conversation_id,sender_id,recipient_id,username,content,message_type,image_url,audio_url,audio_duration,created_at,expires_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)").run(message.id,conversationId,user.id,recipientId,user.username,content,message.message_type,imageUrl,audioUrl,message.audio_duration,message.created_at,expiresAt);
     db.prepare("UPDATE direct_conversations SET updated_at=? WHERE id=?").run(message.created_at,conversationId); attachUpload(upload,"direct",message.id,expiresAt);
     broadcastTo(directClients,conversationId,"message",message); broadcastInbox(user.id,["messages"]); broadcastInbox(recipientId,["messages"]);
     return json(res,201,{ message });
@@ -670,19 +703,22 @@ async function handle(req, res) {
     const groupId = String(url.searchParams.get("groupId") || ""); const membership = groupMember(groupId,user.id);
     if (!membership) return json(res,403,{ error:"无权查看这个群聊" });
     const now = new Date().toISOString();
-    const messages = db.prepare("SELECT id,group_id,sender_id user_id,username,content,message_type,image_url,created_at,expires_at FROM group_messages WHERE group_id=? AND created_at>=? AND expires_at>? ORDER BY created_at ASC LIMIT 100").all(groupId,membership.joined_at,now);
+    const messages = db.prepare("SELECT id,group_id,sender_id user_id,username,content,message_type,image_url,audio_url,audio_duration,created_at,expires_at FROM group_messages WHERE group_id=? AND created_at>=? AND expires_at>? ORDER BY created_at ASC LIMIT 100").all(groupId,membership.joined_at,now);
     db.prepare("UPDATE group_members SET last_read_at=? WHERE group_id=? AND user_id=?").run(now,groupId,user.id); broadcastInbox(user.id,["groups"]);
     return json(res,200,{ messages });
   }
 
   if (url.pathname === "/api/group/messages" && req.method === "POST") {
     const body = await readBody(req); const groupId = String(body.groupId || ""); if (!groupMember(groupId,user.id)) return json(res,403,{ error:"你不在这个群里" });
-    const content = String(body.content || "").trim(); const imageUrl = body.imageUrl ? String(body.imageUrl) : null; const upload = imageUrl ? pendingUpload(imageUrl,user.id) : null;
-    if ((!content && !imageUrl) || content.length>500) return json(res,400,{ error:"请输入文字或选择一张图片" });
-    if (imageUrl && !upload) return json(res,400,{ error:"图片已失效，请重新选择" });
+    const content = String(body.content || "").trim(); const imageUrl = body.imageUrl ? String(body.imageUrl) : null; const audioUrl = body.audioUrl ? String(body.audioUrl) : null; const audioDuration = Math.round(Number(body.audioDuration || 0));
+    if (imageUrl && audioUrl) return json(res,400,{ error:"图片和语音请分开发送" });
+    const upload = imageUrl ? pendingUpload(imageUrl,user.id) : audioUrl ? pendingUpload(audioUrl,user.id) : null;
+    if ((!content && !imageUrl && !audioUrl) || content.length>500) return json(res,400,{ error:"请输入文字、选择图片或录制语音" });
+    if ((imageUrl || audioUrl) && !upload) return json(res,400,{ error:"附件已失效，请重新选择" });
+    if (audioUrl && (audioDuration<1 || audioDuration>MAX_AUDIO_SECONDS)) return json(res,400,{ error:"语音时长需要在 1–60 秒之间" });
     if (!allowAction(messageLimits,user.id,10_000,6)) return json(res,429,{ error:"说慢一点点，休息几秒再发送吧" });
-    const expiresAt = messageExpiry(); const message = { id:randomUUID(),group_id:groupId,user_id:user.id,username:user.username,content,message_type:imageUrl?"image":"text",image_url:imageUrl,created_at:new Date().toISOString(),expires_at:expiresAt };
-    db.prepare("INSERT INTO group_messages (id,group_id,sender_id,username,content,message_type,image_url,created_at,expires_at) VALUES (?,?,?,?,?,?,?,?,?)").run(message.id,groupId,user.id,user.username,content,message.message_type,imageUrl,message.created_at,expiresAt);
+    const expiresAt = messageExpiry(); const message = { id:randomUUID(),group_id:groupId,user_id:user.id,username:user.username,content,message_type:audioUrl?"voice":imageUrl?"image":"text",image_url:imageUrl,audio_url:audioUrl,audio_duration:audioUrl?audioDuration:null,created_at:new Date().toISOString(),expires_at:expiresAt };
+    db.prepare("INSERT INTO group_messages (id,group_id,sender_id,username,content,message_type,image_url,audio_url,audio_duration,created_at,expires_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)").run(message.id,groupId,user.id,user.username,content,message.message_type,imageUrl,audioUrl,message.audio_duration,message.created_at,expiresAt);
     db.prepare("UPDATE private_groups SET updated_at=? WHERE id=?").run(message.created_at,groupId); db.prepare("UPDATE group_members SET last_read_at=? WHERE group_id=? AND user_id=?").run(message.created_at,groupId,user.id); attachUpload(upload,"group",message.id,expiresAt);
     broadcastTo(groupClients,groupId,"message",message); for (const member of db.prepare("SELECT user_id FROM group_members WHERE group_id=?").all(groupId)) broadcastInbox(member.user_id,["groups"]);
     return json(res,201,{ message });

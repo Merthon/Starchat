@@ -7,11 +7,11 @@ type GroupInvite = { id: string; created_at: string; group_id: string; name: str
 type Conversation = { id: string; user_id: string; username: string; songyu_id: string; last_message: string; last_at: string; unread: number; can_message: boolean };
 type PrivateGroup = { id: string; name: string; owner_id: string; role: string; member_count: number; last_message: string; last_at: string; unread: number };
 type GroupMember = Profile & { role: string; joined_at: string; online: boolean };
-type ChatMessage = { id: string; conversation_id?: string; group_id?: string; user_id: string; username: string; content: string; message_type?: "text" | "image"; image_url?: string | null; created_at: string; expires_at?: string };
+type ChatMessage = { id: string; conversation_id?: string; group_id?: string; user_id: string; username: string; content: string; message_type?: "text" | "image" | "voice"; image_url?: string | null; audio_url?: string | null; audio_duration?: number | null; created_at: string; expires_at?: string };
 type ChatTarget = { kind: "direct"; id: string; title: string; userId: string; songyuId: string; canMessage: boolean } | { kind: "group"; id: string; title: string; ownerId: string; memberCount: number };
 type SearchResult = Profile & { is_friend: boolean; request_status: "incoming" | "outgoing" | null };
 
-const CLIENT_VERSION = "2026.08.22-private-network";
+const CLIENT_VERSION = "2026.08.22-voice-session";
 
 function logClient(event: string, details: Record<string, unknown> = {}) {
   void fetch("/api/client-log", { method: "POST", headers: { "Content-Type": "application/json" }, credentials: "same-origin", keepalive: true, body: JSON.stringify({ event, version: CLIENT_VERSION, details }) }).catch(() => undefined);
@@ -52,6 +52,11 @@ export default function Home() {
   const [notice, setNotice] = useState("");
   const [selectedImage, setSelectedImage] = useState<File | null>(null);
   const [selectedImageUrl, setSelectedImageUrl] = useState("");
+  const [voiceBlob, setVoiceBlob] = useState<Blob | null>(null);
+  const [voicePreviewUrl, setVoicePreviewUrl] = useState("");
+  const [voiceDuration, setVoiceDuration] = useState(0);
+  const [recording, setRecording] = useState(false);
+  const [recordingSeconds, setRecordingSeconds] = useState(0);
   const [uploadProgress, setUploadProgress] = useState(0);
   const [lightboxUrl, setLightboxUrl] = useState("");
   const [sidebarOpen, setSidebarOpen] = useState(false);
@@ -68,6 +73,11 @@ export default function Home() {
   const channelRef = useRef<EventSource | null>(null);
   const inboxRef = useRef<EventSource | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const recorderRef = useRef<MediaRecorder | null>(null);
+  const microphoneStreamRef = useRef<MediaStream | null>(null);
+  const recordingTimerRef = useRef<number | null>(null);
+  const recordingStartedRef = useRef(0);
+  const discardRecordingRef = useRef(false);
 
   const notificationCount = incoming.length + groupInvites.length;
   const unreadCount = conversations.reduce((sum, item) => sum + Number(item.unread || 0), 0) + groups.reduce((sum, item) => sum + Number(item.unread || 0), 0);
@@ -158,6 +168,12 @@ export default function Home() {
     return () => window.cancelAnimationFrame(frame);
   }, [messages]);
   useEffect(() => () => { if (selectedImageUrl) URL.revokeObjectURL(selectedImageUrl); }, [selectedImageUrl]);
+  useEffect(() => () => { if (voicePreviewUrl) URL.revokeObjectURL(voicePreviewUrl); }, [voicePreviewUrl]);
+  useEffect(() => () => {
+    if (recordingTimerRef.current) window.clearInterval(recordingTimerRef.current);
+    if (recorderRef.current?.state === "recording") { discardRecordingRef.current = true; recorderRef.current.stop(); }
+    microphoneStreamRef.current?.getTracks().forEach((track) => track.stop());
+  }, []);
 
   async function loadGroupMembers(groupId: string) {
     const response = await fetch(`/api/groups/${encodeURIComponent(groupId)}/members`, { credentials: "same-origin" });
@@ -175,9 +191,10 @@ export default function Home() {
   }
   async function signOut() { await fetch("/api/logout", { method: "POST", credentials: "same-origin" }); setProfile(null); setActiveChat(null); }
 
-  function switchSection(next: "messages" | "contacts" | "me") { setSection(next); setSidebarOpen(false); if (next !== "messages") { setActiveChat(null); setShowDetails(false); } }
-  function openDirect(conversation: Conversation) { setSection("messages"); setActiveChat({ kind: "direct", id: conversation.id, title: conversation.username, userId: conversation.user_id, songyuId: conversation.songyu_id, canMessage: conversation.can_message }); setSidebarOpen(false); setShowDetails(false); }
-  function openGroup(group: PrivateGroup) { setSection("messages"); setActiveChat({ kind: "group", id: group.id, title: group.name, ownerId: group.owner_id, memberCount: group.member_count }); setSidebarOpen(false); setShowDetails(false); }
+  function resetComposerMedia() { if (recording) cancelRecording(); clearImage(); clearVoice(); setDraft(""); }
+  function switchSection(next: "messages" | "contacts" | "me") { setSection(next); setSidebarOpen(false); if (next !== "messages") { resetComposerMedia(); setActiveChat(null); setShowDetails(false); } }
+  function openDirect(conversation: Conversation) { resetComposerMedia(); setSection("messages"); setActiveChat({ kind: "direct", id: conversation.id, title: conversation.username, userId: conversation.user_id, songyuId: conversation.songyu_id, canMessage: conversation.can_message }); setSidebarOpen(false); setShowDetails(false); }
+  function openGroup(group: PrivateGroup) { resetComposerMedia(); setSection("messages"); setActiveChat({ kind: "group", id: group.id, title: group.name, ownerId: group.owner_id, memberCount: group.member_count }); setSidebarOpen(false); setShowDetails(false); }
 
   async function startDirect(friend: Friend | Profile) {
     setActionBusy(friend.id); setNotice("");
@@ -242,26 +259,70 @@ export default function Home() {
     if (response.ok) { setActiveChat({ ...activeChat, canMessage: false }); await refreshAll(); } else setNotice((await response.json()).error || "操作失败");
   }
 
+  async function startRecording() {
+    if (recording || sendBusy) return;
+    if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === "undefined") return setNotice("当前浏览器不支持录音，请换用最新版 Safari 或 Chrome");
+    setNotice(""); clearImage(); clearVoice();
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true } });
+      microphoneStreamRef.current = stream;
+      const candidates = ["audio/mp4;codecs=mp4a.40.2", "audio/mp4", "audio/webm;codecs=opus", "audio/webm", "audio/ogg;codecs=opus"];
+      const mimeType = candidates.find((type) => MediaRecorder.isTypeSupported(type));
+      const recorder = new MediaRecorder(stream, mimeType ? { mimeType, audioBitsPerSecond: 32_000 } : { audioBitsPerSecond: 32_000 });
+      const chunks: BlobPart[] = [];
+      recorderRef.current = recorder; discardRecordingRef.current = false; recordingStartedRef.current = Date.now(); setRecordingSeconds(0);
+      recorder.ondataavailable = (event) => { if (event.data.size) chunks.push(event.data); };
+      recorder.onstop = () => {
+        if (recordingTimerRef.current) window.clearInterval(recordingTimerRef.current); recordingTimerRef.current = null;
+        stream.getTracks().forEach((track) => track.stop()); microphoneStreamRef.current = null; setRecording(false);
+        const duration = Math.max(1, Math.min(60, Math.ceil((Date.now() - recordingStartedRef.current) / 1000)));
+        if (discardRecordingRef.current) { discardRecordingRef.current = false; setRecordingSeconds(0); return; }
+        const blob = new Blob(chunks, { type: recorder.mimeType || chunks.find((chunk) => chunk instanceof Blob)?.type || "audio/webm" });
+        if (!blob.size) return setNotice("没有录到声音，请重新试一次");
+        if (blob.size > 2 * 1024 * 1024) return setNotice("语音文件超过 2MB，请录短一点");
+        setVoiceBlob(blob); setVoiceDuration(duration); setVoicePreviewUrl(URL.createObjectURL(blob)); setRecordingSeconds(0);
+      };
+      recorder.onerror = () => { setNotice("录音失败，请重新授权麦克风"); cancelRecording(); };
+      recorder.start(250); setRecording(true);
+      recordingTimerRef.current = window.setInterval(() => {
+        const seconds = Math.min(60, Math.floor((Date.now() - recordingStartedRef.current) / 1000)); setRecordingSeconds(seconds);
+        if (seconds >= 60 && recorder.state === "recording") recorder.stop();
+      }, 250);
+      (document.activeElement as HTMLElement | null)?.blur?.();
+    } catch (error) {
+      microphoneStreamRef.current?.getTracks().forEach((track) => track.stop()); microphoneStreamRef.current = null;
+      setNotice(error instanceof DOMException && error.name === "NotAllowedError" ? "需要允许麦克风权限才能发送语音" : "无法启动录音，请检查麦克风");
+    }
+  }
+  function stopRecording() { if (recorderRef.current?.state === "recording") recorderRef.current.stop(); }
+  function cancelRecording() { discardRecordingRef.current = true; if (recorderRef.current?.state === "recording") recorderRef.current.stop(); else { microphoneStreamRef.current?.getTracks().forEach((track) => track.stop()); setRecording(false); } }
+  function clearVoice() { if (voicePreviewUrl) URL.revokeObjectURL(voicePreviewUrl); setVoiceBlob(null); setVoicePreviewUrl(""); setVoiceDuration(0); }
+
   async function sendMessage() {
     if (!profile || !activeChat || sendBusy) return;
     if (activeChat.kind === "direct" && !activeChat.canMessage) return setNotice("你们已不是好友，无法继续发送消息");
-    const content = draft.trim(); const image = selectedImage; if (!content && !image) return setNotice("请先写点什么或选择一张图片");
-    setSendBusy(true); setNotice(""); setUploadProgress(image ? 1 : 0); let optimistic: ChatMessage | null = null;
+    if (recording) return setNotice("请先结束录音");
+    const content = draft.trim(); const image = selectedImage; const audio = voiceBlob; if (!content && !image && !audio) return setNotice("请先写点什么、选择图片或录制语音");
+    setSendBusy(true); setNotice(""); setUploadProgress(image || audio ? 1 : 0); let optimistic: ChatMessage | null = null;
     try {
       const imageUrl = image ? await uploadImage(image) : null;
-      optimistic = { id: `pending-${Date.now()}`, user_id: profile.id, username: profile.username, content, message_type: imageUrl ? "image" : "text", image_url: imageUrl, created_at: new Date().toISOString() };
+      const audioUrl = audio ? await uploadAudio(audio) : null;
+      optimistic = { id: `pending-${Date.now()}`, user_id: profile.id, username: profile.username, content, message_type: audioUrl ? "voice" : imageUrl ? "image" : "text", image_url: imageUrl, audio_url: audioUrl, audio_duration: audioUrl ? voiceDuration : null, created_at: new Date().toISOString() };
       setMessages((current) => [...current, optimistic!]);
       const direct = activeChat.kind === "direct";
-      const response = await fetch(direct ? "/api/dm/messages" : "/api/group/messages", { method: "POST", headers: { "Content-Type": "application/json" }, credentials: "same-origin", body: JSON.stringify(direct ? { conversationId: activeChat.id, content, imageUrl } : { groupId: activeChat.id, content, imageUrl }) });
+      const response = await fetch(direct ? "/api/dm/messages" : "/api/group/messages", { method: "POST", headers: { "Content-Type": "application/json" }, credentials: "same-origin", body: JSON.stringify(direct ? { conversationId: activeChat.id, content, imageUrl, audioUrl, audioDuration: voiceDuration } : { groupId: activeChat.id, content, imageUrl, audioUrl, audioDuration: voiceDuration }) });
       const data = await response.json(); if (!response.ok) throw new Error(data.error || "消息发送失败");
       setMessages((current) => { const clean = current.filter((item) => item.id !== optimistic?.id); return clean.some((item) => item.id === data.message.id) ? clean : [...clean, data.message]; });
-      setDraft(""); clearImage(); await refreshAll();
+      setDraft(""); clearImage(); clearVoice(); await refreshAll();
     } catch (error) { if (optimistic) setMessages((current) => current.filter((item) => item.id !== optimistic?.id)); setNotice(error instanceof Error ? error.message : "消息发送失败"); } finally { setSendBusy(false); setUploadProgress(0); }
   }
   function uploadImage(file: File): Promise<string> {
     return new Promise((resolve, reject) => { const request = new XMLHttpRequest(); request.open("POST", "/api/images"); request.withCredentials = true; request.setRequestHeader("Content-Type", file.type); request.upload.onprogress = (event) => { if (event.lengthComputable) setUploadProgress(Math.round(event.loaded / event.total * 100)); }; request.onerror = () => reject(new Error("图片上传失败")); request.onload = () => { try { const data = JSON.parse(request.responseText || "{}"); request.status >= 200 && request.status < 300 ? resolve(data.imageUrl) : reject(new Error(data.error || "图片上传失败")); } catch { reject(new Error("图片上传响应异常")); } }; request.send(file); });
   }
-  function chooseImage(file?: File) { if (!file) return; if (!["image/jpeg","image/png","image/webp","image/gif"].includes(file.type)) return setNotice("只支持 JPEG、PNG、WebP 和 GIF 图片"); if (file.size > 2 * 1024 * 1024) return setNotice("图片不能超过 2MB"); if (selectedImageUrl) URL.revokeObjectURL(selectedImageUrl); setSelectedImage(file); setSelectedImageUrl(URL.createObjectURL(file)); }
+  function uploadAudio(blob: Blob): Promise<string> {
+    return new Promise((resolve, reject) => { const request = new XMLHttpRequest(); request.open("POST", "/api/audio"); request.withCredentials = true; request.setRequestHeader("Content-Type", blob.type || "application/octet-stream"); request.upload.onprogress = (event) => { if (event.lengthComputable) setUploadProgress(Math.round(event.loaded / event.total * 100)); }; request.onerror = () => reject(new Error("语音上传失败")); request.onload = () => { try { const data = JSON.parse(request.responseText || "{}"); request.status >= 200 && request.status < 300 ? resolve(data.audioUrl) : reject(new Error(data.error || "语音上传失败")); } catch { reject(new Error("语音上传响应异常")); } }; request.send(blob); });
+  }
+  function chooseImage(file?: File) { if (!file) return; if (!["image/jpeg","image/png","image/webp","image/gif"].includes(file.type)) return setNotice("只支持 JPEG、PNG、WebP 和 GIF 图片"); if (file.size > 2 * 1024 * 1024) return setNotice("图片不能超过 2MB"); clearVoice(); if (selectedImageUrl) URL.revokeObjectURL(selectedImageUrl); setSelectedImage(file); setSelectedImageUrl(URL.createObjectURL(file)); }
   function clearImage() { if (selectedImageUrl) URL.revokeObjectURL(selectedImageUrl); setSelectedImage(null); setSelectedImageUrl(""); if (fileInputRef.current) fileInputRef.current.value = ""; }
   function handlePaste(event: ClipboardEvent<HTMLTextAreaElement>) { const image = [...event.clipboardData.files].find((file) => file.type.startsWith("image/")); if (image) { event.preventDefault(); chooseImage(image); } }
   function handleKey(event: KeyboardEvent<HTMLTextAreaElement>) { if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) { event.preventDefault(); void sendMessage(); } }
@@ -302,8 +363,14 @@ export default function Home() {
       <section className={`conversation private-conversation ${section !== "messages" || !activeChat ? "home-mode" : ""}`}>
         {section === "messages" && activeChat ? <>
           <header className="chat-header"><button className="mobile-menu" onClick={() => setSidebarOpen(true)}>☰{unreadCount > 0 && <i />}</button>{activeChat.kind === "group" ? <span className="group-avatar header-group">群</span> : <span className="avatar header-avatar" style={{ background: avatarColor(activeChat.title) }}>{activeChat.title.slice(0,1)}</span>}<div className="header-copy"><h1>{activeChat.title}</h1><p>🔒 {activeChat.kind === "group" ? `${activeChat.memberCount} 位成员 · 新成员看不到加入前消息` : `${activeChat.songyuId} · 仅双方可见`}</p></div><span className="retention-pill">12h 自毁</span><button className="people-toggle" onClick={() => setShowDetails((value) => !value)}>{activeChat.kind === "group" ? "群成员" : "好友资料"}</button></header>
-          <div className="message-scroll" ref={messageScrollRef}><div className="date-divider"><span>最近 12 小时</span></div><div className="system-line"><span>✦</span> 这是私密聊天，到期消息会自动消失</div>{messages.length === 0 && <div className="empty-chat"><span>✉</span><strong>这里还没有消息</strong><small>{activeChat.kind === "group" ? "等待好友接受邀请，或先留一句话" : "说声你好，开始聊天吧"}</small></div>}{messages.map((message,index) => { const mine = message.user_id === profile.id; const grouped = index>0 && messages[index-1].user_id===message.user_id && new Date(message.created_at).getTime()-new Date(messages[index-1].created_at).getTime()<300_000; return <article key={message.id} className={`message-row ${mine?"mine":""} ${grouped?"grouped":""}`}>{!mine && !grouped && <span className="avatar message-avatar" style={{ background: avatarColor(message.username) }}>{message.username.slice(0,1)}</span>}<div className="message-body">{!grouped && <div className="message-meta"><strong>{mine?"我":message.username}</strong><time>{formatTime(message.created_at)}</time></div>}{message.image_url && <button className="image-message" onClick={() => setLightboxUrl(message.image_url || "")}><img src={message.image_url} alt="聊天图片" /></button>}{message.content && <p className={message.image_url?"image-caption":""}>{message.content}</p>}</div></article>; })}</div>
-          <div className="composer-wrap">{activeChat.kind === "direct" && !activeChat.canMessage ? <div className="chat-disabled">你们已不是好友，无法继续发送消息</div> : <form className="composer" onSubmit={(event) => { event.preventDefault(); void sendMessage(); }}>{selectedImageUrl && <div className="selected-image"><img src={selectedImageUrl} alt="待发送" /><div><strong>{selectedImage?.name}</strong><small>{uploadProgress ? `上传 ${uploadProgress}%` : "单图最大 2MB"}</small></div><button type="button" onClick={clearImage}>×</button></div>}<textarea value={draft} onChange={(event) => { setDraft(event.target.value.slice(0,500)); setNotice(""); }} onKeyDown={handleKey} onPaste={handlePaste} placeholder={`发消息给「${activeChat.title}」…`} rows={1} /><div className="composer-actions"><div className="composer-tools"><input ref={fileInputRef} className="file-input" type="file" accept="image/jpeg,image/png,image/webp,image/gif" onChange={(event) => chooseImage(event.target.files?.[0])} /><button type="button" className="attachment-button" onClick={() => fileInputRef.current?.click()}>▧ <span>图片</span></button><span className={notice ? "send-error" : ""}>{notice || `${draft.length}/500 · 12h 自毁`}</span></div><button className="send-button" type="submit" aria-disabled={(!draft.trim()&&!selectedImage)||sendBusy}>{sendBusy?"…":"↑"}</button></div></form>}</div>
+          <div className="message-scroll" ref={messageScrollRef}><div className="date-divider"><span>最近 12 小时</span></div><div className="system-line"><span>✦</span> 这是私密聊天，到期消息会自动消失</div>{messages.length === 0 && <div className="empty-chat"><span>✉</span><strong>这里还没有消息</strong><small>{activeChat.kind === "group" ? "等待好友接受邀请，或先留一句话" : "说声你好，开始聊天吧"}</small></div>}{messages.map((message,index) => { const mine = message.user_id === profile.id; const grouped = index>0 && messages[index-1].user_id===message.user_id && new Date(message.created_at).getTime()-new Date(messages[index-1].created_at).getTime()<300_000; return <article key={message.id} className={`message-row ${mine?"mine":""} ${grouped?"grouped":""}`}>{!mine && !grouped && <span className="avatar message-avatar" style={{ background: avatarColor(message.username) }}>{message.username.slice(0,1)}</span>}<div className="message-body">{!grouped && <div className="message-meta"><strong>{mine?"我":message.username}</strong><time>{formatTime(message.created_at)}</time></div>}{message.image_url && <button className="image-message" onClick={() => setLightboxUrl(message.image_url || "")}><img src={message.image_url} alt="聊天图片" /></button>}{message.audio_url && <div className="voice-message"><span>◖</span><audio controls preload="metadata" src={message.audio_url} /><small>{message.audio_duration || 1}″</small></div>}{message.content && <p className={message.image_url || message.audio_url?"image-caption":""}>{message.content}</p>}</div></article>; })}</div>
+          <div className="composer-wrap">{activeChat.kind === "direct" && !activeChat.canMessage ? <div className="chat-disabled">你们已不是好友，无法继续发送消息</div> : <form className="composer" onSubmit={(event) => { event.preventDefault(); void sendMessage(); }}>
+            {selectedImageUrl && <div className="selected-image"><img src={selectedImageUrl} alt="待发送" /><div><strong>{selectedImage?.name}</strong><small>{uploadProgress ? `上传 ${uploadProgress}%` : "单图最大 2MB"}</small></div><button type="button" onClick={clearImage}>×</button></div>}
+            {recording && <div className="recording-bar"><i /><strong>正在录音 {recordingSeconds}″</strong><span>最长 60 秒</span><button type="button" className="record-stop" onClick={stopRecording}>停止</button><button type="button" className="record-cancel" onClick={cancelRecording}>取消</button></div>}
+            {voicePreviewUrl && !recording && <div className="voice-preview"><span>语音 {voiceDuration}″</span><audio controls preload="metadata" src={voicePreviewUrl} /><button type="button" onClick={clearVoice}>×</button></div>}
+            <textarea value={draft} disabled={recording} onChange={(event) => { setDraft(event.target.value.slice(0,500)); setNotice(""); }} onKeyDown={handleKey} onPaste={handlePaste} placeholder={recording ? "正在录音…" : `发消息给「${activeChat.title}」…`} rows={1} />
+            <div className="composer-actions"><div className="composer-tools"><input ref={fileInputRef} className="file-input" type="file" accept="image/jpeg,image/png,image/webp,image/gif" onChange={(event) => chooseImage(event.target.files?.[0])} /><button type="button" className="attachment-button" onClick={() => fileInputRef.current?.click()} disabled={recording || Boolean(voiceBlob)}>▧ <span>图片</span></button><button type="button" className={`voice-button ${recording ? "active" : ""}`} onClick={() => void startRecording()} disabled={sendBusy || recording || Boolean(selectedImage) || Boolean(voiceBlob)} aria-label="录制语音">● <span>语音</span></button><span className={notice ? "send-error" : ""}>{notice || `${draft.length}/500 · 语音最长60秒 · 12h自毁`}</span></div><button className="send-button" type="submit" aria-disabled={(!draft.trim()&&!selectedImage&&!voiceBlob)||sendBusy||recording}>{sendBusy?"…":"↑"}</button></div>
+          </form>}</div>
         </> : <PrivateHome section={section} profile={profile} friends={friends} incoming={incoming} outgoing={outgoing} groupInvites={groupInvites} notice={notice} songyuQuery={songyuQuery} setSongyuQuery={setSongyuQuery} searchBusy={searchBusy} searchResult={searchResult} requestNote={requestNote} setRequestNote={setRequestNote} actionBusy={actionBusy} onSearch={searchBySongyuId} onSendRequest={sendFriendRequest} onRespondFriend={respondFriend} onRespondInvite={respondInvite} onStartDirect={startDirect} onMenu={() => setSidebarOpen(true)} onCreateGroup={() => setCreateGroupOpen(true)} />}
       </section>
 
