@@ -1,5 +1,4 @@
 import { FormEvent, KeyboardEvent, useEffect, useMemo, useRef, useState } from "react";
-import { createClient, type RealtimeChannel, type SupabaseClient, type User } from "@supabase/supabase-js";
 
 type Room = {
   id: string;
@@ -19,14 +18,7 @@ type ChatMessage = {
   created_at: string;
 };
 
-type Profile = { id: string; username: string; email?: string };
-
-const SUPABASE_URL = import.meta.env.VITE_SUPABASE_URL;
-const SUPABASE_ANON_KEY = import.meta.env.VITE_SUPABASE_ANON_KEY;
-const hasSupabase = Boolean(SUPABASE_URL && SUPABASE_ANON_KEY);
-const supabase: SupabaseClient | null = hasSupabase
-  ? createClient(SUPABASE_URL!, SUPABASE_ANON_KEY!)
-  : null;
+type Profile = { id: string; username: string };
 
 const ROOMS: Room[] = [
   { id: "forest", name: "松林客厅", description: "随便聊聊，认识新朋友", symbol: "松", tone: "pine", online: 28 },
@@ -62,16 +54,10 @@ function formatTime(value: string) {
   return new Intl.DateTimeFormat("zh-CN", { hour: "2-digit", minute: "2-digit", hour12: false }).format(new Date(value));
 }
 
-function profileFromUser(user: User): Profile {
-  const fallback = user.email?.split("@")[0] || "松语朋友";
-  return { id: user.id, username: user.user_metadata?.username || fallback, email: user.email };
-}
-
 export default function Home() {
   const [profile, setProfile] = useState<Profile | null>(null);
   const [checkingSession, setCheckingSession] = useState(true);
   const [authMode, setAuthMode] = useState<"register" | "login">("register");
-  const [email, setEmail] = useState("");
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
   const [authMessage, setAuthMessage] = useState("");
@@ -85,81 +71,55 @@ export default function Home() {
   const [showPeople, setShowPeople] = useState(false);
   const [onlineNames, setOnlineNames] = useState<string[]>(["青禾", "小岛", "山眠", "北桥", "晚星"]);
   const messageEndRef = useRef<HTMLDivElement>(null);
-  const channelRef = useRef<RealtimeChannel | BroadcastChannel | null>(null);
+  const channelRef = useRef<EventSource | null>(null);
 
   const activeRoom = rooms.find((room) => room.id === activeRoomId) || rooms[0];
 
   useEffect(() => {
-    if (!supabase) {
-      const saved = sessionStorage.getItem("songyu-demo-profile");
-      queueMicrotask(() => {
-        if (saved) setProfile(JSON.parse(saved));
-        setCheckingSession(false);
-      });
-      return;
-    }
-    supabase.auth.getSession().then(({ data }) => {
-      if (data.session?.user) setProfile(profileFromUser(data.session.user));
-      setCheckingSession(false);
-    });
-    const { data } = supabase.auth.onAuthStateChange((_event, session) => {
-      setProfile(session?.user ? profileFromUser(session.user) : null);
-      setCheckingSession(false);
-    });
-    return () => data.subscription.unsubscribe();
+    fetch("/api/me", { credentials: "same-origin" })
+      .then(async (response) => {
+        if (response.ok) setProfile((await response.json()).user);
+      })
+      .finally(() => setCheckingSession(false));
   }, []);
 
   useEffect(() => {
     if (!profile) return;
-    const currentProfile = profile;
     let cancelled = false;
 
     async function connectRoom() {
-      if (supabase) {
-        const { data: roomData } = await supabase.from("rooms").select("id,name,description,symbol,tone").order("created_at");
-        if (!cancelled && roomData?.length) {
-          setRooms(roomData.map((room) => ({ ...room, online: 1 })));
-        }
-        const { data, error } = await supabase
-          .from("messages")
-          .select("id,room_id,user_id,username,content,created_at")
-          .eq("room_id", activeRoomId)
-          .order("created_at", { ascending: true })
-          .limit(100);
-        if (!cancelled && !error) setMessages(data || []);
-
-        const channel = supabase.channel(`room:${activeRoomId}`, { config: { presence: { key: currentProfile.id } } });
-        channel
-          .on("postgres_changes", { event: "INSERT", schema: "public", table: "messages", filter: `room_id=eq.${activeRoomId}` }, (payload) => {
-            const incoming = payload.new as ChatMessage;
-            setMessages((current) => current.some((item) => item.id === incoming.id) ? current : [...current, incoming]);
-          })
-          .on("presence", { event: "sync" }, () => {
-            const state = channel.presenceState<{ username: string }>();
-            const names = Object.values(state).flat().map((item) => item.username).filter(Boolean);
-            setOnlineNames([...new Set(names)]);
-            setRooms((current) => current.map((room) => room.id === activeRoomId ? { ...room, online: names.length } : room));
-          })
-          .subscribe(async (status) => {
-            if (status === "SUBSCRIBED") await channel.track({ username: currentProfile.username, online_at: new Date().toISOString() });
-          });
-        channelRef.current = channel;
-      } else {
-        setMessages(DEMO_MESSAGES[activeRoomId] || []);
-        const channel = new BroadcastChannel(`songyu:${activeRoomId}`);
-        channel.onmessage = (event: MessageEvent<ChatMessage>) => setMessages((current) => [...current, event.data]);
-        channelRef.current = channel;
-        setOnlineNames([currentProfile.username, "青禾", "小岛", "山眠", "北桥"]);
+      const [roomResponse, messageResponse] = await Promise.all([
+        fetch("/api/rooms", { credentials: "same-origin" }),
+        fetch(`/api/messages?roomId=${encodeURIComponent(activeRoomId)}`, { credentials: "same-origin" }),
+      ]);
+      if (roomResponse.ok) {
+        const data = await roomResponse.json();
+        if (!cancelled && data.rooms?.length) setRooms(data.rooms);
       }
+      if (messageResponse.ok) {
+        const data = await messageResponse.json();
+        if (!cancelled) setMessages(data.messages || []);
+      }
+
+      const events = new EventSource(`/api/events?roomId=${encodeURIComponent(activeRoomId)}`);
+      events.addEventListener("message", (event) => {
+        const incoming = JSON.parse((event as MessageEvent).data) as ChatMessage;
+        setMessages((current) => current.some((item) => item.id === incoming.id)
+          ? current.map((item) => item.id.startsWith("pending-") && item.content === incoming.content ? incoming : item)
+          : [...current, incoming]);
+      });
+      events.addEventListener("presence", (event) => {
+        const data = JSON.parse((event as MessageEvent).data) as { names: string[]; count: number };
+        setOnlineNames(data.names);
+        setRooms((current) => current.map((room) => room.id === activeRoomId ? { ...room, online: data.count } : room));
+      });
+      channelRef.current = events;
     }
 
     connectRoom();
     return () => {
       cancelled = true;
-      if (channelRef.current) {
-        if ("unsubscribe" in channelRef.current) channelRef.current.unsubscribe();
-        else channelRef.current.close();
-      }
+      channelRef.current?.close();
       channelRef.current = null;
     };
   }, [activeRoomId, profile]);
@@ -171,29 +131,27 @@ export default function Home() {
   async function handleAuth(event: FormEvent) {
     event.preventDefault();
     setAuthMessage("");
-    if (!hasSupabase) {
-      const cleanName = username.trim();
-      if (cleanName.length < 2) return setAuthMessage("昵称至少需要 2 个字哦");
-      const demoProfile = { id: crypto.randomUUID(), username: cleanName };
-      sessionStorage.setItem("songyu-demo-profile", JSON.stringify(demoProfile));
-      setProfile(demoProfile);
-      return;
-    }
-    if (!email.trim() || password.length < 6 || (authMode === "register" && username.trim().length < 2)) {
-      return setAuthMessage("请检查邮箱、昵称和至少 6 位的密码");
-    }
+    if (username.trim().length < 2 || password.length < 6) return setAuthMessage("昵称至少 2 个字，密码至少 6 位哦");
     setAuthBusy(true);
-    const result = authMode === "register"
-      ? await supabase!.auth.signUp({ email: email.trim(), password, options: { data: { username: username.trim() } } })
-      : await supabase!.auth.signInWithPassword({ email: email.trim(), password });
-    setAuthBusy(false);
-    if (result.error) setAuthMessage(result.error.message);
-    else if (authMode === "register" && !result.data.session) setAuthMessage("注册成功，请去邮箱完成确认后再登录");
+    try {
+      const response = await fetch(`/api/${authMode}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        credentials: "same-origin",
+        body: JSON.stringify({ username: username.trim(), password }),
+      });
+      const data = await response.json();
+      if (!response.ok) setAuthMessage(data.error || "暂时无法进入，请稍后再试");
+      else setProfile(data.user);
+    } catch {
+      setAuthMessage("暂时连接不到松林，请稍后再试");
+    } finally {
+      setAuthBusy(false);
+    }
   }
 
   async function handleSignOut() {
-    if (supabase) await supabase.auth.signOut();
-    sessionStorage.removeItem("songyu-demo-profile");
+    await fetch("/api/logout", { method: "POST", credentials: "same-origin" });
     setProfile(null);
   }
 
@@ -202,18 +160,17 @@ export default function Home() {
     if (!content || !profile || sendBusy) return;
     setDraft("");
     setSendBusy(true);
-    if (supabase) {
-      const optimistic: ChatMessage = { id: `pending-${crypto.randomUUID()}`, room_id: activeRoomId, user_id: profile.id, username: profile.username, content, created_at: new Date().toISOString() };
-      setMessages((current) => [...current, optimistic]);
-      const { error } = await supabase.from("messages").insert({ room_id: activeRoomId, user_id: profile.id, username: profile.username, content });
-      if (error) {
-        setMessages((current) => current.filter((item) => item.id !== optimistic.id));
-        setDraft(content);
-      }
-    } else {
-      const message: ChatMessage = { id: crypto.randomUUID(), room_id: activeRoomId, user_id: profile.id, username: profile.username, content, created_at: new Date().toISOString() };
-      setMessages((current) => [...current, message]);
-      if (channelRef.current && "postMessage" in channelRef.current) channelRef.current.postMessage(message);
+    const optimistic: ChatMessage = { id: `pending-${crypto.randomUUID()}`, room_id: activeRoomId, user_id: profile.id, username: profile.username, content, created_at: new Date().toISOString() };
+    setMessages((current) => [...current, optimistic]);
+    const response = await fetch("/api/messages", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      credentials: "same-origin",
+      body: JSON.stringify({ roomId: activeRoomId, content }),
+    });
+    if (!response.ok) {
+      setMessages((current) => current.filter((item) => item.id !== optimistic.id));
+      setDraft(content);
     }
     setSendBusy(false);
   }
@@ -255,21 +212,16 @@ export default function Home() {
             <div className="mobile-brand"><span className="brand-mark">松</span><span>松语</span></div>
             <p className="eyebrow">欢迎来到松语</p>
             <h2>{authMode === "register" ? "创建你的松林名片" : "欢迎回来"}</h2>
-            <p className="auth-intro">{hasSupabase ? "简单几步，就可以加入正在发生的聊天。" : "现在是体验模式，起个昵称就能先逛逛。"}</p>
+            <p className="auth-intro">简单几步，就可以加入正在发生的聊天。</p>
 
-            {hasSupabase && (
-              <div className="auth-tabs" role="tablist">
-                <button className={authMode === "register" ? "active" : ""} onClick={() => { setAuthMode("register"); setAuthMessage(""); }}>注册</button>
-                <button className={authMode === "login" ? "active" : ""} onClick={() => { setAuthMode("login"); setAuthMessage(""); }}>登录</button>
-              </div>
-            )}
+            <div className="auth-tabs" role="tablist">
+              <button type="button" className={authMode === "register" ? "active" : ""} onClick={() => { setAuthMode("register"); setAuthMessage(""); }}>注册</button>
+              <button type="button" className={authMode === "login" ? "active" : ""} onClick={() => { setAuthMode("login"); setAuthMessage(""); }}>登录</button>
+            </div>
 
             <form onSubmit={handleAuth} className="auth-form">
-              {authMode === "register" && (
-                <label>你的昵称<div className="input-wrap"><span>@</span><input value={username} onChange={(event) => setUsername(event.target.value)} placeholder="例如：山间来信" maxLength={18} autoFocus /></div></label>
-              )}
-              {hasSupabase && <label>邮箱<div className="input-wrap"><span>✉</span><input type="email" value={email} onChange={(event) => setEmail(event.target.value)} placeholder="name@example.com" autoFocus={authMode === "login"} /></div></label>}
-              {hasSupabase && <label>密码<div className="input-wrap"><span>·</span><input type="password" value={password} onChange={(event) => setPassword(event.target.value)} placeholder="至少 6 位" minLength={6} /></div></label>}
+              <label>你的昵称<div className="input-wrap"><span>@</span><input value={username} onChange={(event) => setUsername(event.target.value)} placeholder="例如：山间来信" maxLength={18} autoFocus /></div></label>
+              <label>密码<div className="input-wrap"><span>·</span><input type="password" value={password} onChange={(event) => setPassword(event.target.value)} placeholder="至少 6 位" minLength={6} maxLength={72} /></div></label>
               {authMessage && <p className="form-message">{authMessage}</p>}
               <button className="primary-button" disabled={authBusy}>{authBusy ? "请稍等…" : authMode === "register" ? "进入松林" : "继续聊天"}<span>→</span></button>
             </form>
@@ -309,7 +261,6 @@ export default function Home() {
           <button className="mobile-menu" onClick={() => setSidebarOpen(true)} aria-label="打开房间列表">☰</button>
           <span className={`room-symbol ${activeRoom.tone}`}>{activeRoom.symbol}</span>
           <div className="header-copy"><h1>{activeRoom.name}</h1><p><span className="live-dot" /> {activeRoom.online || onlineNames.length} 人在线 · {activeRoom.description}</p></div>
-          {!hasSupabase && <span className="demo-pill">体验模式</span>}
           <button className="people-toggle" onClick={() => setShowPeople((value) => !value)}>成员 <span>{memberCards.length}</span></button>
         </header>
 
