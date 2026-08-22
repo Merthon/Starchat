@@ -352,8 +352,11 @@ function conversationList(userId) {
     const other = db.prepare("SELECT id,username,songyu_id FROM users WHERE id=?").get(otherId);
     if (!other) return null;
     const last = db.prepare("SELECT content,message_type,created_at FROM direct_messages WHERE conversation_id=? AND expires_at>? ORDER BY created_at DESC LIMIT 1").get(conversation.id,now);
+    const canMessage = areFriends(userId,otherId) && !blockedEitherWay(userId,otherId);
+    // Empty legacy conversations and expired deleted-friend threads must not leave strangers in the message list.
+    if (!canMessage && !last) return null;
     const unread = db.prepare("SELECT COUNT(*) count FROM direct_messages WHERE conversation_id=? AND recipient_id=? AND read_at IS NULL AND expires_at>?").get(conversation.id,userId,now).count;
-    return { id: conversation.id, user_id: other.id, username: other.username, songyu_id: other.songyu_id, last_message: last ? (last.message_type === "image" ? "[图片]" : last.content) : "开始一段私密对话", last_at: last?.created_at || conversation.updated_at, unread, can_message: areFriends(userId,otherId) && !blockedEitherWay(userId,otherId) };
+    return { id: conversation.id, user_id: other.id, username: other.username, songyu_id: other.songyu_id, last_message: last ? (last.message_type === "image" ? "[图片]" : last.content) : "开始一段私密对话", last_at: last?.created_at || conversation.updated_at, unread, can_message: canMessage };
   }).filter(Boolean);
 }
 
