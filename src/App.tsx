@@ -182,7 +182,7 @@ export default function Home() {
     setDraft("");
     setSendError("");
     setSendBusy(true);
-    const optimistic: ChatMessage = { id: `pending-${crypto.randomUUID()}`, room_id: activeRoomId, user_id: profile.id, username: profile.username, content, created_at: new Date().toISOString() };
+    const optimistic: ChatMessage = { id: `pending-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`, room_id: activeRoomId, user_id: profile.id, username: profile.username, content, created_at: new Date().toISOString() };
     setMessages((current) => [...current, optimistic]);
     try {
       logClient("message_request_started", { roomId: activeRoomId, length: content.length });
