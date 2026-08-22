@@ -19,6 +19,17 @@ type ChatMessage = {
 };
 
 type Profile = { id: string; username: string };
+const CLIENT_VERSION = "2026.08.22-hotfix2";
+
+function logClient(event: string, details: Record<string, unknown> = {}) {
+  void fetch("/api/client-log", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    credentials: "same-origin",
+    keepalive: true,
+    body: JSON.stringify({ event, version: CLIENT_VERSION, details }),
+  }).catch(() => undefined);
+}
 
 const ROOMS: Room[] = [
   { id: "forest", name: "松林客厅", description: "随便聊聊，认识新朋友", symbol: "松", tone: "pine", online: 28 },
@@ -73,10 +84,12 @@ export default function Home() {
   const [onlineNames, setOnlineNames] = useState<string[]>(["青禾", "小岛", "山眠", "北桥", "晚星"]);
   const messageEndRef = useRef<HTMLDivElement>(null);
   const channelRef = useRef<EventSource | null>(null);
+  const inputLoggedRef = useRef(false);
 
   const activeRoom = rooms.find((room) => room.id === activeRoomId) || rooms[0];
 
   useEffect(() => {
+    logClient("app_loaded", { path: window.location.pathname });
     fetch("/api/me", { credentials: "same-origin" })
       .then(async (response) => {
         if (response.ok) setProfile((await response.json()).user);
@@ -103,6 +116,8 @@ export default function Home() {
       }
 
       const events = new EventSource(`/api/events?roomId=${encodeURIComponent(activeRoomId)}`);
+      events.addEventListener("open", () => logClient("realtime_open", { roomId: activeRoomId }));
+      events.addEventListener("error", () => logClient("realtime_error", { roomId: activeRoomId, readyState: events.readyState }));
       events.addEventListener("message", (event) => {
         const incoming = JSON.parse((event as MessageEvent).data) as ChatMessage;
         setMessages((current) => current.some((item) => item.id === incoming.id)
@@ -158,13 +173,19 @@ export default function Home() {
 
   async function sendMessage() {
     const content = draft.trim();
-    if (!content || !profile || sendBusy) return;
+    logClient("send_function_entered", { roomId: activeRoomId, draftLength: content.length, hasProfile: Boolean(profile), sendBusy });
+    if (!content || !profile || sendBusy) {
+      setSendError(!content ? "请先写一点想说的话" : !profile ? "登录状态已失效，请重新登录" : "上一条消息还在发送中");
+      logClient("send_blocked", { empty: !content, hasProfile: Boolean(profile), sendBusy });
+      return;
+    }
     setDraft("");
     setSendError("");
     setSendBusy(true);
     const optimistic: ChatMessage = { id: `pending-${crypto.randomUUID()}`, room_id: activeRoomId, user_id: profile.id, username: profile.username, content, created_at: new Date().toISOString() };
     setMessages((current) => [...current, optimistic]);
     try {
+      logClient("message_request_started", { roomId: activeRoomId, length: content.length });
       const response = await fetch("/api/messages", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -172,6 +193,7 @@ export default function Home() {
         body: JSON.stringify({ roomId: activeRoomId, content }),
       });
       const data = await response.json();
+      logClient("message_response", { status: response.status, ok: response.ok });
       if (!response.ok) throw new Error(data.error || "消息发送失败");
       const saved = data.message as ChatMessage;
       setMessages((current) => {
@@ -179,6 +201,7 @@ export default function Home() {
         return withoutPending.some((item) => item.id === saved.id) ? withoutPending : [...withoutPending, saved];
       });
     } catch (error) {
+      logClient("message_request_failed", { error: error instanceof Error ? error.message : "unknown" });
       setMessages((current) => current.filter((item) => item.id !== optimistic.id));
       setDraft(content);
       setSendError(error instanceof Error ? error.message : "消息发送失败，请稍后重试");
@@ -190,13 +213,24 @@ export default function Home() {
   function handleDraftKeyDown(event: KeyboardEvent<HTMLTextAreaElement>) {
     if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
       event.preventDefault();
+      logClient("composer_enter", { draftLength: draft.trim().length });
       sendMessage();
     }
   }
 
   function handleSendSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
+    logClient("composer_submit", { draftLength: draft.trim().length, sendBusy });
     sendMessage();
+  }
+
+  function handleDraftChange(value: string) {
+    setDraft(value.slice(0, 500));
+    setSendError("");
+    if (!inputLoggedRef.current && value.length > 0) {
+      inputLoggedRef.current = true;
+      logClient("composer_input_started", { roomId: activeRoomId });
+    }
   }
 
   const memberCards = useMemo(() => [...new Set([profile?.username, ...onlineNames].filter(Boolean) as string[])], [onlineNames, profile]);
@@ -302,8 +336,8 @@ export default function Home() {
 
         <div className="composer-wrap">
           <form className="composer" onSubmit={handleSendSubmit}>
-            <textarea value={draft} onChange={(event) => setDraft(event.target.value.slice(0, 500))} onKeyDown={handleDraftKeyDown} placeholder={`说点什么给「${activeRoom.name}」吧…`} rows={1} />
-            <div className="composer-actions"><span className={sendError ? "send-error" : ""}>{sendError || `${draft.length}/500 · Enter 发送`}</span><button type="submit" disabled={!draft.trim() || sendBusy} aria-label="发送消息">{sendBusy ? "…" : "↑"}</button></div>
+            <textarea value={draft} onChange={(event) => handleDraftChange(event.target.value)} onKeyDown={handleDraftKeyDown} placeholder={`说点什么给「${activeRoom.name}」吧…`} rows={1} />
+            <div className="composer-actions"><span className={sendError ? "send-error" : ""}>{sendError || `${draft.length}/500 · Enter 发送 · ${CLIENT_VERSION}`}</span><button type="submit" aria-disabled={!draft.trim() || sendBusy} onPointerDown={() => logClient("send_button_pointer", { draftLength: draft.trim().length, sendBusy })} aria-label="发送消息">{sendBusy ? "…" : "↑"}</button></div>
           </form>
         </div>
       </section>

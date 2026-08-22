@@ -132,6 +132,7 @@ button { color: inherit; }
 .composer-actions span.send-error { color: #a45d49; font-weight: 600; }
 .composer-actions button { width: 32px; height: 32px; border: 0; border-radius: 10px; color: white; background: var(--pine); cursor: pointer; }
 .composer-actions button:disabled { color: #a8afaa; background: #eceeea; cursor: default; }
+.composer-actions button[aria-disabled="true"] { color: #a8afaa; background: #eceeea; }
 
 .people-panel { display: flex; flex-direction: column; padding: 0 18px; border-left: 1px solid var(--line); background: #faf9f4; }
 .people-header { height: 82px; display: flex; align-items: center; justify-content: space-between; border-bottom: 1px solid var(--line); }

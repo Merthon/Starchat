@@ -173,6 +173,23 @@ async function handle(req, res) {
   if (url.pathname === "/api/health" && req.method === "GET") return json(res, 200, { ok: true });
   if (["POST", "PUT", "PATCH", "DELETE"].includes(req.method) && !sameOrigin(req)) return json(res, 403, { error: "请求来源无效" });
 
+  if (url.pathname === "/api/client-log" && req.method === "POST") {
+    const body = await readBody(req);
+    const safeEvent = String(body.event || "unknown").slice(0, 80);
+    const safeVersion = String(body.version || "unknown").slice(0, 40);
+    const safeDetails = body.details && typeof body.details === "object" ? body.details : {};
+    console.log(JSON.stringify({
+      type: "client_event",
+      event: safeEvent,
+      version: safeVersion,
+      details: safeDetails,
+      ip: String(req.headers["x-forwarded-for"] || req.socket.remoteAddress || "").split(",")[0],
+      userAgent: String(req.headers["user-agent"] || "").slice(0, 180),
+      at: new Date().toISOString(),
+    }));
+    return json(res, 202, { ok: true });
+  }
+
   if (url.pathname === "/api/register" && req.method === "POST") {
     const body = await readBody(req);
     const username = String(body.username || "").trim();
@@ -227,6 +244,7 @@ async function handle(req, res) {
     const body = await readBody(req);
     const roomId = String(body.roomId || "");
     const content = String(body.content || "").trim();
+    console.log(JSON.stringify({ type: "message_attempt", userId: user.id, roomId, length: content.length, at: new Date().toISOString() }));
     if (!db.prepare("SELECT id FROM rooms WHERE id = ?").get(roomId)) return json(res, 404, { error: "房间不存在" });
     if (!content || content.length > 500) return json(res, 400, { error: "消息需要在 1–500 字之间" });
     if (!allowMessage(user.id)) return json(res, 429, { error: "说慢一点点，休息几秒再发送吧" });
@@ -234,6 +252,7 @@ async function handle(req, res) {
     db.prepare("INSERT INTO messages (id, room_id, user_id, username, content, created_at) VALUES (?, ?, ?, ?, ?, ?)")
       .run(message.id, message.room_id, message.user_id, message.username, message.content, message.created_at);
     broadcast(roomId, "message", message);
+    console.log(JSON.stringify({ type: "message_saved", messageId: message.id, userId: user.id, roomId, at: message.created_at }));
     return json(res, 201, { message });
   }
 
