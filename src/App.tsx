@@ -1,5 +1,3 @@
-"use client";
-
 import { FormEvent, KeyboardEvent, useEffect, useMemo, useRef, useState } from "react";
 import { createClient, type RealtimeChannel, type SupabaseClient, type User } from "@supabase/supabase-js";
 
@@ -23,8 +21,8 @@ type ChatMessage = {
 
 type Profile = { id: string; username: string; email?: string };
 
-const SUPABASE_URL = process.env.NEXT_PUBLIC_SUPABASE_URL;
-const SUPABASE_ANON_KEY = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY;
+const SUPABASE_URL = import.meta.env.VITE_SUPABASE_URL;
+const SUPABASE_ANON_KEY = import.meta.env.VITE_SUPABASE_ANON_KEY;
 const hasSupabase = Boolean(SUPABASE_URL && SUPABASE_ANON_KEY);
 const supabase: SupabaseClient | null = hasSupabase
   ? createClient(SUPABASE_URL!, SUPABASE_ANON_KEY!)
@@ -113,6 +111,7 @@ export default function Home() {
 
   useEffect(() => {
     if (!profile) return;
+    const currentProfile = profile;
     let cancelled = false;
 
     async function connectRoom() {
@@ -129,7 +128,7 @@ export default function Home() {
           .limit(100);
         if (!cancelled && !error) setMessages(data || []);
 
-        const channel = supabase.channel(`room:${activeRoomId}`, { config: { presence: { key: profile.id } } });
+        const channel = supabase.channel(`room:${activeRoomId}`, { config: { presence: { key: currentProfile.id } } });
         channel
           .on("postgres_changes", { event: "INSERT", schema: "public", table: "messages", filter: `room_id=eq.${activeRoomId}` }, (payload) => {
             const incoming = payload.new as ChatMessage;
@@ -142,7 +141,7 @@ export default function Home() {
             setRooms((current) => current.map((room) => room.id === activeRoomId ? { ...room, online: names.length } : room));
           })
           .subscribe(async (status) => {
-            if (status === "SUBSCRIBED") await channel.track({ username: profile.username, online_at: new Date().toISOString() });
+            if (status === "SUBSCRIBED") await channel.track({ username: currentProfile.username, online_at: new Date().toISOString() });
           });
         channelRef.current = channel;
       } else {
@@ -150,7 +149,7 @@ export default function Home() {
         const channel = new BroadcastChannel(`songyu:${activeRoomId}`);
         channel.onmessage = (event: MessageEvent<ChatMessage>) => setMessages((current) => [...current, event.data]);
         channelRef.current = channel;
-        setOnlineNames([profile.username, "青禾", "小岛", "山眠", "北桥"]);
+        setOnlineNames([currentProfile.username, "青禾", "小岛", "山眠", "北桥"]);
       }
     }
 

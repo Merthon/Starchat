@@ -1,100 +1,72 @@
-# vinext-starter
+# 松语 Songyu
 
-A clean full-stack starter running on
-[vinext](https://github.com/cloudflare/vinext), with optional Cloudflare D1 and
-Drizzle support.
+一个温暖、轻量的实时聊天室 MVP。用户可以通过邮箱注册账号、选择公共房间、查看在线成员并实时收发消息。
 
-## Prerequisites
+## 技术栈
 
-- Node.js `>=22.13.0`
+- React 19 + TypeScript
+- Vite
+- Supabase Auth
+- Supabase PostgreSQL + Realtime + Presence
 
-## Quick Start
+## 本地运行
+
+需要 Node.js 20 或更高版本。
 
 ```bash
 npm install
+cp .env.example .env.local
 npm run dev
+```
+
+如果暂时没有配置 Supabase，网站会自动进入体验模式。体验模式的数据不会持久保存，只适合预览界面和交互。
+
+## 配置 Supabase
+
+1. 创建一个 Supabase 项目。
+2. 打开 Supabase 的 SQL Editor，执行 `supabase/schema.sql`。
+3. 在项目设置中复制 Project URL 和 anon public key。
+4. 填写 `.env.local`：
+
+```env
+VITE_SUPABASE_URL=https://your-project.supabase.co
+VITE_SUPABASE_ANON_KEY=your-anon-key
+```
+
+5. 在 Supabase Authentication 设置中填写正式站点 URL。开发阶段可加入 `http://localhost:5173`。
+
+前端只能使用 anon public key，不要把 service role key 放入任何 `VITE_` 环境变量。
+
+## 构建与部署
+
+```bash
 npm run build
 ```
 
-This starter does not use `wrangler.jsonc`.
+构建结果位于 `dist/`，可以部署到 Nginx、Caddy 或任何静态文件服务器。
 
-## Included Shape
+Nginx 单页应用配置示例：
 
-- edit site code under `app/`
-- `.openai/hosting.json` declares optional Sites D1 and R2 bindings
-- `vite.config.ts` simulates declared bindings for local development
-- `db/schema.ts` starts intentionally empty
-- `examples/d1/` contains an optional D1 example surface
-- `drizzle.config.ts` supports local migration generation when needed
+```nginx
+server {
+    listen 80;
+    server_name chat.example.com;
+    root /var/www/songyu/dist;
+    index index.html;
 
-## Workspace Auth Headers
-
-Signed-in visitors receive both `oai-authenticated-user-id` and `oai-authenticated-user-email`. Private Sites require every visitor to sign in; public Sites may also have anonymous visitors, for whom neither header is present.
-
-The user ID is stable for the same user on the same Site and different across Sites. Email and name are intended for display or contact purposes.
-
-SIWC-authenticated workspace sites may also receive
-`oai-authenticated-user-full-name` when the user's SIWC profile has a non-empty
-`name` claim. The full-name value is percent-encoded UTF-8 and is accompanied by
-`oai-authenticated-user-full-name-encoding: percent-encoded-utf-8`.
-
-Treat the full name as optional and fall back to email when it is absent:
-
-```tsx
-import { headers } from "next/headers";
-
-export default async function Home() {
-  const requestHeaders = await headers();
-  const userId = requestHeaders.get("oai-authenticated-user-id");
-  const email = requestHeaders.get("oai-authenticated-user-email");
-  const encodedFullName = requestHeaders.get("oai-authenticated-user-full-name");
-  const fullName =
-    encodedFullName &&
-    requestHeaders.get("oai-authenticated-user-full-name-encoding") ===
-      "percent-encoded-utf-8"
-      ? decodeURIComponent(encodedFullName)
-      : null;
-
-  const displayName = fullName ?? email;
-  // ...
+    location / {
+        try_files $uri $uri/ /index.html;
+    }
 }
 ```
 
-## Optional Dispatch-Owned ChatGPT Sign-In
+生产环境建议同时启用 HTTPS、安全响应头，并在 Supabase 中限制允许的站点地址。
 
-Import the ready-to-use helpers from `app/chatgpt-auth.ts` when the site needs
-optional or required ChatGPT sign-in:
+## 项目结构
 
-- Use `getChatGPTUser()` for optional signed-in UI.
-- Use `requireChatGPTUser(returnTo)` for server-rendered pages that should send
-  anonymous visitors through Sign in with ChatGPT.
-- Use `chatGPTSignInPath(returnTo)` and `chatGPTSignOutPath(returnTo)` for
-  browser links or actions.
-- Pass a same-origin relative `returnTo` path for the destination after sign-in
-  or sign-out. The helper validates and safely encodes it.
-- Mark protected pages with `export const dynamic = "force-dynamic"` because
-  they depend on per-request identity headers.
-
-Dispatch owns `/signin-with-chatgpt`, `/signout-with-chatgpt`, `/callback`, the
-OAuth cookies, and identity header injection. Do not implement app routes for
-those reserved paths. Routes that do not import and call the helper remain
-anonymous-compatible.
-
-SIWC establishes identity only; it does not prove workspace membership. Use the
-Sites hosting platform's access policy controls for workspace-wide restrictions,
-or enforce explicit server-side membership or allowlist checks.
-
-Use SIWC for account pages, user-specific dashboards, saved records, and write
-actions tied to the current ChatGPT user. Leave public content anonymous.
-
-## Useful Commands
-
-- `npm run dev`: start local development
-- `npm run build`: verify the vinext build output
-- `npm test`: build the starter and verify its rendered loading skeleton
-- `npm run db:generate`: generate Drizzle migrations after schema changes
-
-## Learn More
-
-- [vinext Documentation](https://github.com/cloudflare/vinext)
-- [Drizzle D1 Guide](https://orm.drizzle.team/docs/get-started/d1-new)
+```text
+src/App.tsx            页面、注册登录与实时聊天逻辑
+src/styles.css         响应式视觉样式
+supabase/schema.sql    数据表、索引与 RLS 安全策略
+public/og.png          分享卡片
+```
