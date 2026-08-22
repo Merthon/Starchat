@@ -62,7 +62,7 @@ button { color: inherit; }
 .primary-button span { font-size: 19px; font-weight: 400; }
 .privacy-note { margin: 20px 0 0; color: #a2aaa5; font-size: 11px; text-align: center; }
 
-.chat-shell { width: 100%; height: var(--app-height, 100%); min-height: 0; max-height: var(--app-height, 100%); display: grid; grid-template-columns: 300px minmax(430px, 1fr) 280px; overflow: hidden; background: #f8f7f2; }
+.chat-shell { position: absolute; top: var(--app-top, 0px); right: 0; left: 0; width: 100%; height: var(--app-height, 100%); min-height: 0; max-height: var(--app-height, 100%); display: grid; grid-template-columns: 300px minmax(430px, 1fr) 280px; overflow: hidden; background: #f8f7f2; }
 .room-sidebar, .people-panel { min-width: 0; background: #f5f2e9; }
 .room-sidebar { display: flex; flex-direction: column; border-right: 1px solid var(--line); }
 .sidebar-brand { height: 82px; display: flex; align-items: center; gap: 12px; padding: 0 24px; border-bottom: 1px solid var(--line); }
@@ -258,6 +258,12 @@ button { color: inherit; }
   .room-item { min-height: 62px; }
   .dm-item { min-height: 57px; }
   .image-lightbox { padding-left: 10px; padding-right: 10px; }
+  html.keyboard-open .composer-wrap { padding-top: 4px; padding-bottom: 4px; }
+  html.keyboard-open .composer { min-height: 58px; padding-top: 7px; padding-bottom: 6px; }
+  html.keyboard-open .composer textarea { min-height: 25px; }
+  html.keyboard-open .composer-actions span:not(.send-error) { display: none; }
+  html.keyboard-open .composer-actions .attachment-button,
+  html.keyboard-open .composer-actions .send-button { width: 34px; height: 34px; }
 }
 
 @media (prefers-reduced-motion: reduce) { * { scroll-behavior: auto !important; transition: none !important; } }

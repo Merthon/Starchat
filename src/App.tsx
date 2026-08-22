@@ -33,7 +33,7 @@ type Conversation = {
   unread: number;
 };
 
-const CLIENT_VERSION = "2026.08.22-mobile-viewport-fix";
+const CLIENT_VERSION = "2026.08.22-mobile-keyboard-fix";
 
 function logClient(event: string, details: Record<string, unknown> = {}) {
   void fetch("/api/client-log", {
@@ -99,9 +99,16 @@ export default function Home() {
 
   useEffect(() => {
     const viewport = window.visualViewport;
+    let largestViewportHeight = Math.max(window.innerHeight, viewport?.height || 0);
     const syncViewportHeight = () => {
       const height = Math.round(viewport?.height || window.innerHeight);
+      const offsetTop = Math.max(0, Math.round(viewport?.offsetTop || 0));
+      const composerFocused = document.activeElement instanceof HTMLTextAreaElement || document.activeElement instanceof HTMLInputElement;
+      if (!composerFocused) largestViewportHeight = Math.max(largestViewportHeight, window.innerHeight, height);
+      const keyboardOpen = composerFocused && height < largestViewportHeight - 120;
       document.documentElement.style.setProperty("--app-height", `${height}px`);
+      document.documentElement.style.setProperty("--app-top", `${offsetTop}px`);
+      document.documentElement.classList.toggle("keyboard-open", keyboardOpen);
     };
     syncViewportHeight();
     window.addEventListener("resize", syncViewportHeight);
@@ -114,6 +121,8 @@ export default function Home() {
       viewport?.removeEventListener("resize", syncViewportHeight);
       viewport?.removeEventListener("scroll", syncViewportHeight);
       document.documentElement.style.removeProperty("--app-height");
+      document.documentElement.style.removeProperty("--app-top");
+      document.documentElement.classList.remove("keyboard-open");
     };
   }, []);
 
