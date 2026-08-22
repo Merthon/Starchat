@@ -67,6 +67,7 @@ export default function Home() {
   const [messages, setMessages] = useState<ChatMessage[]>(DEMO_MESSAGES.forest);
   const [draft, setDraft] = useState("");
   const [sendBusy, setSendBusy] = useState(false);
+  const [sendError, setSendError] = useState("");
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [showPeople, setShowPeople] = useState(false);
   const [onlineNames, setOnlineNames] = useState<string[]>(["青禾", "小岛", "山眠", "北桥", "晚星"]);
@@ -159,27 +160,43 @@ export default function Home() {
     const content = draft.trim();
     if (!content || !profile || sendBusy) return;
     setDraft("");
+    setSendError("");
     setSendBusy(true);
     const optimistic: ChatMessage = { id: `pending-${crypto.randomUUID()}`, room_id: activeRoomId, user_id: profile.id, username: profile.username, content, created_at: new Date().toISOString() };
     setMessages((current) => [...current, optimistic]);
-    const response = await fetch("/api/messages", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      credentials: "same-origin",
-      body: JSON.stringify({ roomId: activeRoomId, content }),
-    });
-    if (!response.ok) {
+    try {
+      const response = await fetch("/api/messages", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        credentials: "same-origin",
+        body: JSON.stringify({ roomId: activeRoomId, content }),
+      });
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.error || "消息发送失败");
+      const saved = data.message as ChatMessage;
+      setMessages((current) => {
+        const withoutPending = current.filter((item) => item.id !== optimistic.id);
+        return withoutPending.some((item) => item.id === saved.id) ? withoutPending : [...withoutPending, saved];
+      });
+    } catch (error) {
       setMessages((current) => current.filter((item) => item.id !== optimistic.id));
       setDraft(content);
+      setSendError(error instanceof Error ? error.message : "消息发送失败，请稍后重试");
+    } finally {
+      setSendBusy(false);
     }
-    setSendBusy(false);
   }
 
   function handleDraftKeyDown(event: KeyboardEvent<HTMLTextAreaElement>) {
-    if (event.key === "Enter" && !event.shiftKey) {
+    if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
       event.preventDefault();
       sendMessage();
     }
+  }
+
+  function handleSendSubmit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    sendMessage();
   }
 
   const memberCards = useMemo(() => [...new Set([profile?.username, ...onlineNames].filter(Boolean) as string[])], [onlineNames, profile]);
@@ -284,10 +301,10 @@ export default function Home() {
         </div>
 
         <div className="composer-wrap">
-          <div className="composer">
+          <form className="composer" onSubmit={handleSendSubmit}>
             <textarea value={draft} onChange={(event) => setDraft(event.target.value.slice(0, 500))} onKeyDown={handleDraftKeyDown} placeholder={`说点什么给「${activeRoom.name}」吧…`} rows={1} />
-            <div className="composer-actions"><span>{draft.length}/500 · Enter 发送</span><button onClick={sendMessage} disabled={!draft.trim() || sendBusy} aria-label="发送消息">↑</button></div>
-          </div>
+            <div className="composer-actions"><span className={sendError ? "send-error" : ""}>{sendError || `${draft.length}/500 · Enter 发送`}</span><button type="submit" disabled={!draft.trim() || sendBusy} aria-label="发送消息">{sendBusy ? "…" : "↑"}</button></div>
+          </form>
         </div>
       </section>
 

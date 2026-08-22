@@ -128,6 +128,8 @@ button { color: inherit; }
 .composer textarea::placeholder { color: #a8aeaa; }
 .composer-actions { display: flex; justify-content: space-between; align-items: center; }
 .composer-actions span { color: #b0b4b1; font-size: 8px; }
+.composer-actions span:not(:empty) { max-width: calc(100% - 48px); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.composer-actions span.send-error { color: #a45d49; font-weight: 600; }
 .composer-actions button { width: 32px; height: 32px; border: 0; border-radius: 10px; color: white; background: var(--pine); cursor: pointer; }
 .composer-actions button:disabled { color: #a8afaa; background: #eceeea; cursor: default; }
 
