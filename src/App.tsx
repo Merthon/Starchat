@@ -33,7 +33,7 @@ type Conversation = {
   unread: number;
 };
 
-const CLIENT_VERSION = "2026.08.22-private-retention";
+const CLIENT_VERSION = "2026.08.22-mobile-viewport-fix";
 
 function logClient(event: string, details: Record<string, unknown> = {}) {
   void fetch("/api/client-log", {
@@ -87,7 +87,7 @@ export default function Home() {
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [showPeople, setShowPeople] = useState(false);
   const [privateBusyId, setPrivateBusyId] = useState("");
-  const messageEndRef = useRef<HTMLDivElement>(null);
+  const messageScrollRef = useRef<HTMLDivElement>(null);
   const channelRef = useRef<EventSource | null>(null);
   const inboxRef = useRef<EventSource | null>(null);
   const inputLoggedRef = useRef(false);
@@ -96,6 +96,26 @@ export default function Home() {
   const activeRoom = rooms.find((room) => room.id === activeRoomId) || rooms[0];
   const totalUnread = conversations.reduce((total, item) => total + Number(item.unread || 0), 0);
   const chatTitle = viewMode === "direct" ? activeConversation?.username || "私信" : activeRoom.name;
+
+  useEffect(() => {
+    const viewport = window.visualViewport;
+    const syncViewportHeight = () => {
+      const height = Math.round(viewport?.height || window.innerHeight);
+      document.documentElement.style.setProperty("--app-height", `${height}px`);
+    };
+    syncViewportHeight();
+    window.addEventListener("resize", syncViewportHeight);
+    window.addEventListener("orientationchange", syncViewportHeight);
+    viewport?.addEventListener("resize", syncViewportHeight);
+    viewport?.addEventListener("scroll", syncViewportHeight);
+    return () => {
+      window.removeEventListener("resize", syncViewportHeight);
+      window.removeEventListener("orientationchange", syncViewportHeight);
+      viewport?.removeEventListener("resize", syncViewportHeight);
+      viewport?.removeEventListener("scroll", syncViewportHeight);
+      document.documentElement.style.removeProperty("--app-height");
+    };
+  }, []);
 
   async function refreshConversations() {
     const response = await fetch("/api/dm/conversations", { credentials: "same-origin" });
@@ -214,7 +234,12 @@ export default function Home() {
   }, [activeConversation?.id, activeRoomId, profile, viewMode]);
 
   useEffect(() => {
-    messageEndRef.current?.scrollIntoView({ behavior: "smooth" });
+    const scroller = messageScrollRef.current;
+    if (!scroller) return;
+    const frame = window.requestAnimationFrame(() => {
+      scroller.scrollTo({ top: scroller.scrollHeight, behavior: "smooth" });
+    });
+    return () => window.cancelAnimationFrame(frame);
   }, [messages]);
 
   useEffect(() => () => {
@@ -268,6 +293,11 @@ export default function Home() {
     setSidebarOpen(false);
     setShowPeople(false);
     clearSelectedImage();
+  }
+
+  function openPeoplePanel() {
+    setSidebarOpen(false);
+    setShowPeople(true);
   }
 
   async function startPrivateChat(member: Member) {
@@ -484,9 +514,9 @@ export default function Home() {
               </button>
             ))}
           </nav>
-          <div className="sidebar-heading private-heading"><span>我的私信</span><button type="button" onClick={() => setShowPeople(true)} title="发起私聊">＋</button></div>
+          <div className="sidebar-heading private-heading"><span>我的私信</span><button type="button" onClick={openPeoplePanel} title="发起私聊">＋</button></div>
           <nav className="dm-list" aria-label="私信列表">
-            {conversations.length === 0 && <button type="button" className="dm-empty" onClick={() => setShowPeople(true)}>还没有私信，去和某个人打个招呼吧</button>}
+            {conversations.length === 0 && <button type="button" className="dm-empty" onClick={openPeoplePanel}>还没有私信，去和某个人打个招呼吧</button>}
             {conversations.map((conversation) => (
               <button key={conversation.id} className={`dm-item ${viewMode === "direct" && activeConversation?.id === conversation.id ? "active" : ""}`} onClick={() => openConversation(conversation)}>
                 <span className="avatar" style={{ background: avatarColor(conversation.username) }}>{conversation.username.slice(0, 1)}</span>
@@ -522,7 +552,7 @@ export default function Home() {
           <button className="people-toggle" onClick={() => setShowPeople((value) => !value)}>找人私聊 <span>{totalUnread ? `· ${totalUnread} 未读` : ""}</span></button>
         </header>
 
-        <div className="message-scroll">
+        <div className="message-scroll" ref={messageScrollRef}>
           <div className="date-divider"><span>最近 12 小时</span></div>
           <div className="system-line"><span>✦</span> {viewMode === "direct" ? `这是你和「${activeConversation?.username || "对方"}」的私密对话` : `欢迎来到「${activeRoom.name}」`} · 消息到期后自动消失</div>
           {messages.length === 0 && <div className="empty-chat"><span>{viewMode === "direct" ? "✉" : "🌲"}</span><strong>{viewMode === "direct" ? "说声你好，开启这段私聊" : "这里暂时很安静"}</strong><small>发送的文字和图片会保留 12 小时</small></div>}
@@ -540,7 +570,6 @@ export default function Home() {
               </article>
             );
           })}
-          <div ref={messageEndRef} />
         </div>
 
         <div className="composer-wrap">
